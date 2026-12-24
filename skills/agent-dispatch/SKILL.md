@@ -23,7 +23,7 @@ Protocol fields (`from`, `to`) always use canonical underscore identifiers (`^[a
 
 - `dot` (aliases: `dots`, `/to-dot`) -> `references/agents/dot.md` (`status: active`)
 - `gemini_app` (aliases: `gemini`, `gemini-app`) -> `references/agents/gemini-app.md` (`status: active`)
-- `grok` (aliases: `grok_bot`, `grok-bot`, `/to-grok`) -> `references/agents/grok.md` (`status: planned`)
+- `grok` (aliases: `grok_bot`, `grok-bot`, `/to-grok`) -> `references/agents/grok.md` (`status: active`)
 - `duet` (aliases: `claude_duet`, `claude-duet`, `/to-duet`) -> `references/agents/duet.md` (`status: planned`)
 - Adapter template for new agents -> `references/agents/_template.md`
 - Inbound trigger rules (`dot`: `trigger-v1.6` (strict v1.3 gates retained); `gemini_app`: `trigger-v1.6`) -> `references/inbound-triggers.md`
@@ -44,7 +44,7 @@ Protocol fields (`from`, `to`) always use canonical underscore identifiers (`^[a
    - **`protocol`**: `agent-dispatch/v1`
    - **`kind`**: `request` for new tasks or follow-up rounds; `receipt` only when answering an authorized `request` whose `reply_policy` was `reply-once`.
    - **`task_slug`**: `^[a-z0-9_]{1,48}$` (lowercase ASCII letters, digits, underscores only; **hyphens `-` are forbidden**). Reuse the exact `task_slug` on follow-ups.
-   - **`request_id`**: `^[a-z0-9_]{1,64}$`. For `kind: request` (especially `reply_policy: reply-once`), append a 6-char lowercase hex nonce suffix (for example, `spec_audit_20261223_r1_a9f3c2`) to lower blind-guess collision probability (correlation token only, NOT cryptographic sender authentication). If a prior send outcome is uncertain, inspect sent/inbox records before retrying; reuse the exact `request_id` on a true retry of an unacknowledged dispatch, and mint a new `request_id` (with a fresh 6-char hex nonce) on a new `mode: followup` round.
+   - **`request_id`**: `^[a-z0-9_]{1,64}$`. For `kind: request` (especially `reply_policy: reply-once`), append a 6-char lowercase hex nonce suffix (for example, `spec_audit_20261223_r1_a9f3c2`) to lower blind-guess collision probability (correlation token only, NOT cryptographic sender authentication). When targeting `grok`, keep `request_id` ≤ 20 characters (for example, `261224_r2_9a3f1c`) to avoid Grok's outbound plain-text long-line reflow. If a prior send outcome is uncertain, inspect sent/inbox records before retrying; reuse the exact `request_id` on a true retry of an unacknowledged dispatch, and mint a new `request_id` (with a fresh 6-char hex nonce) on a new `mode: followup` round.
    - **`in_reply_to`**: `none` when `kind: request`; exact `request_id` of the fulfilled request when `kind: receipt`.
    - **`from`**: Canonical `agent_id` of the current host (for example, `gemini_app`).
    - **`to`**: Canonical `agent_id` of the target (for example, `dot`).
