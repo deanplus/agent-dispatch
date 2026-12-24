@@ -1,0 +1,26 @@
+protocol: agent-dispatch/v1
+kind: <request | receipt>
+task_slug: <lowercase_letters_digits_underscores_1_to_48>
+request_id: <lowercase_letters_digits_underscores_1_to_64>
+in_reply_to: <none | original_request_id>
+from: <canonical_source_agent_id>
+to: <canonical_target_agent_id>
+mode: <new | followup>
+reply_policy: <no-reply | reply-once>
+
+# --- Use the body skeleton below when kind: request (remove this comment and the receipt skeleton below before sending) ---
+Task Objective:
+<Describe the objective, scope, and constraints in plain text. Never repeat control headers such as "Mode:" here. Do not use decorative Markdown such as **, #, or fenced code blocks; preserve literal characters in paths, URLs, and identifiers.>
+
+Reference Pointers:
+<Canonicalized ~/ local path or explicit authorized Google Drive URL; use none if not applicable>
+
+Output Requirements:
+1. <Expected deliverable format, explicit verdict field (such as review_verdict), or target file path>
+2. <Reporting expectations in the peer's native UI, plus receipt instructions strictly matching the top-level reply_policy value>
+
+# --- Use the body skeleton below when kind: receipt (remove this comment and the request skeleton above before sending) ---
+# For cross-review / delta-followup review receipts, the first line after the blank line MUST be the standalone verdict field:
+review_verdict: <approved | changes_requested>
+
+<Non-review single-hop receipts may omit the review_verdict line and output structured execution results directly. Review receipts should follow with three sections: "1. Must-Fix Issues / 2. Suggested Improvements / 3. Verified Clean", without decorative Markdown.>
