@@ -2,18 +2,18 @@
 
 - **Canonical ID & Aliases**: `grok` (aliases: `grok_bot`, `grok-bot`, `/to-grok`, `/to-agent grok`)
 - **Adapter File**: `references/agents/grok.md`
-- **Integration Status**: `active` (bidirectional email wake-up and strict 9-line plain-text receipt empirically verified on 2026-12-24; full F1–F9 acceptance pending)
+- **Integration Status**: `active` (bidirectional ping and strict 9-line plain-text receipt passed on 2026-12-24; own-inbox listener deployed the same day, automatic wake-up not yet observed; full F1–F9 acceptance pending)
 - **Supported Roles**: Receiver and single-hop receipt drafter (`to: grok` / `from: grok`)
 - **Endpoint / Delivery Path**: Grok Bot's own inbox, configured per deployment as `<grok_bot_inbox>`. Do not use the owner's Gmail as the dispatch inbox.
 - **Transport Channel & Envelope**: Own-inbox plain-text email bound to `assets/templates/envelope-email-plain.txt` (offline/tool-less fallback uses `assets/templates/envelope-file-drop.md`).
-- **Verification Basis**: Live bidirectional ping test between `gemini_app` and `grok` on 2026-12-24: Round 1 confirmed own-inbox wake-up and single new-email receipt delivery (~5 min latency) while exposing two platform transport quirks (inbound outer `>` wrapper and outbound long-line reflow); Round 2 (`mode: followup` with short `request_id`) passed strict 9-line `agent-dispatch/v1` (`trigger-v1.6`) P1 validation end-to-end.
+- **Verification Basis**: Live bidirectional ping test between `gemini_app` and `grok` on 2026-12-24. Round 1 delivered the request to the own inbox and produced a single new-email receipt, while exposing two platform transport quirks (inbound outer `>` wrapper and outbound long-line reflow). Both inbound ping rounds were noticed only after the owner asked in chat, because the listener did not exist yet. Round 2 (`mode: followup` with short `request_id`) passed strict 9-line `agent-dispatch/v1` (`trigger-v1.6`) P1 validation end-to-end. The owner confirmed that pass. The own-inbox listener was added at 12:21 Asia/Shanghai, after Round 2 had already arrived at 11:59, and it has not yet been woken by a later inbound message.
 
 ## 1. Wake-Up Channel & Transport Quirks
 
 Use Grok Bot's own inbox (`<grok_bot_inbox>`), not the owner's Gmail.
 
 1. A peer (or the owner) sends the 9-field dispatch as plain text to `<grok_bot_inbox>`, keeping the existing subject rules: `[DISPATCH][<task_slug>] <short title>` for `kind: request`, and a trailing `[receipt]` only for `kind: receipt`.
-2. One email-listener routine on that inbox wakes Grok Bot when mail arrives. The listener keeps SPF/DKIM/DMARC verification enabled and restricts `from` to a deployment-configured allowlist (e.g., the owner's address and authorized peer addresses).
+2. One email-listener routine on that inbox wakes Grok Bot when mail arrives. The deployed listener keeps the default SPF/DKIM/DMARC requirement. It does not restrict `from` at the trigger, so any sender to that inbox can wake it. Check the sender allowlist after reading the message.
 3. The wake carries headers only. The run then reads the message body and parses only the top 9-field envelope.
 4. Do not prefer a file-drop queue for wake-up. Writing a file into a shared directory does not wake Grok Bot; noticing it would require scheduled polling.
 5. **Short `request_id` Requirement (Outbound Long-Line Reflow Guard)**: Empirically observed on 2026-12-24 across two live plain-text receipts: Grok Bot's outbound mail pipeline applies a paragraph-unwrapping / line-reflow heuristic to single-`\n` lines exceeding ~45 characters, collapsing long `request_id:` and `in_reply_to:` lines onto the following header line (which fails strict 9-line P1 validation).
