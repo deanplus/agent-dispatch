@@ -931,7 +931,7 @@ class DispatchToolTests(unittest.TestCase):
         )
         self.assertEqual(rc, 2)
 
-        # Clean approved receipt -> persist receipt FIRST -> pending_kill (early_approved_stop) -> killed
+        # Clean approved receipt -> persist receipt FIRST -> pending_kill (early_approved_stop with bound vr) -> killed
         r_subj = f"[DISPATCH][{TASK_SLUG}] Round 1 review [receipt]"
         s1 = self.write_json("s1.json", [{"id": "rcpt_1", "threadId": "rcpt_1"}])
         m1 = self.write_json("m1.json", make_receipt_gmail_json("rcpt_1", r_subj, make_receipt_body()))
@@ -954,7 +954,16 @@ class DispatchToolTests(unittest.TestCase):
         rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_path)
         self.assertEqual(rc, 0)
         rc, pt = self.run_cli(
-            "ledger", "begin-poller-transition", "--ledger", ledger, "--state", "pending_kill", "--purpose", "early_approved_stop"
+            "ledger",
+            "begin-poller-transition",
+            "--ledger",
+            ledger,
+            "--state",
+            "pending_kill",
+            "--purpose",
+            "early_approved_stop",
+            "--verify-receipt-json",
+            vr_path,
         )
         self.assertEqual(rc, 0, pt)
         self.assertEqual(pt["poller_transition"]["purpose"], "early_approved_stop")
@@ -964,11 +973,12 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(st["ledger"]["poller"]["poller_stop_reason"], "approved_awaiting_user")
         self.assertEqual(st["ledger"]["task_state"], "active")
 
-        # Continuing mode=followup from approved_awaiting_user requires --old-round-census-json!
+        # Continuing mode=followup from approved_awaiting_user requires fresh bound --closure-census JSON!
         rc, _ = self.run_cli(
             "ledger", "begin-send", "--ledger", ledger, "--request-id", REQ2, "--mode", "followup", "--reply-policy", "reply-once"
         )
         self.assertEqual(rc, 2)
+        # Non-closure-census vr1 MUST be rejected as --old-round-census-json!
         rc, _ = self.run_cli(
             "ledger",
             "begin-send",
@@ -982,6 +992,37 @@ class DispatchToolTests(unittest.TestCase):
             "reply-once",
             "--old-round-census-json",
             vr_path,
+        )
+        self.assertEqual(rc, 2)
+        rc, cc_old = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            ledger,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s1,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m1,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 0, cc_old)
+        cc_old_path = self.write_json("cc_old.json", cc_old)
+        rc, _ = self.run_cli(
+            "ledger",
+            "begin-send",
+            "--ledger",
+            ledger,
+            "--request-id",
+            REQ2,
+            "--mode",
+            "followup",
+            "--reply-policy",
+            "reply-once",
+            "--old-round-census-json",
+            cc_old_path,
         )
         self.assertEqual(rc, 0)
 
@@ -1222,6 +1263,602 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(rc, 0, fcx)
         self.assertEqual(fcx["task_state"], "cancelled")
         self.assertTrue(fcx["has_conflict_preserved"])
+
+    # ------------------------------------------------------------------
+    # 8. Cross-Command Regression Tests (Dot Impl R1 B1-B4 Counterexamples)
+    # ------------------------------------------------------------------
+
+    def test_cross_command_regressions_b1_b2_b3_b4(self) -> None:
+        r_subj = f"[DISPATCH][{TASK_SLUG}] Round 1 review [receipt]"
+
+        # [B1] Unauthenticated approved receipt: verify-receipt -> record-receipt -> early_approved_stop & stage_a_skipped_approved MUST FAIL
+        l_b1, _, _ = self.init_and_send_r1(ledger_name="l_b1.json", task_kind="review", enable_cond_stop=True)
+        s1 = self.write_json("b1_s1.json", [{"id": "rcpt_unauth", "threadId": "rcpt_unauth"}])
+        m_unauth = self.write_json(
+            "b1_unauth.json",
+            make_receipt_gmail_json(
+                "rcpt_unauth",
+                r_subj,
+                make_receipt_body(verdict_line="review_verdict: approved"),
+                auth_results=["mx.google.com; dkim=fail header.i=@dotmail.com; dmarc=fail header.from=dotmail.com"],
+            ),
+        )
+        rc, vr_unauth = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b1,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s1,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_unauth,
+        )
+        self.assertEqual(rc, 0, vr_unauth)
+        self.assertFalse(vr_unauth["sole_receipt"]["transport_auth_passed"])
+        self.assertFalse(vr_unauth["early_poller_stop_eligible"])
+        vr_unauth_p = self.write_json("vr_unauth.json", vr_unauth)
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", l_b1, "--verify-receipt-json", vr_unauth_p)
+        self.assertEqual(rc, 0)
+        # Stage A skip MUST fail!
+        rc, _ = self.run_cli(
+            "ledger", "commit-poller", "--ledger", l_b1, "--action", "stage_a_skipped_approved", "--verify-receipt-json", vr_unauth_p
+        )
+        self.assertEqual(rc, 2)
+        # Transition to Stage B, then early_approved_stop pending_kill MUST ALSO fail!
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_b1, "--state", "pending_mount", "--purpose", "recurring_cron"
+        )
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli(
+            "ledger",
+            "commit-poller",
+            "--ledger",
+            l_b1,
+            "--action",
+            "mounted",
+            "--poller-task-id",
+            "task-b1-cron",
+            "--poller-phase",
+            "recurring_cron",
+            "--max-iterations",
+            "15",
+        )
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli(
+            "ledger",
+            "begin-poller-transition",
+            "--ledger",
+            l_b1,
+            "--state",
+            "pending_kill",
+            "--purpose",
+            "early_approved_stop",
+            "--verify-receipt-json",
+            vr_unauth_p,
+        )
+        self.assertEqual(rc, 2)
+
+        # [B2a] Full --search-json WITHOUT --ledger MUST return uncertain (never clean)
+        _, sent_r1_path, _ = self.init_and_send_r1(ledger_name="l_b2a_ref.json")
+        m_good = self.write_json("b2_good.json", make_receipt_gmail_json("rcpt_g1", r_subj, make_receipt_body()))
+        s_g1 = self.write_json("b2_sg1.json", [{"id": "rcpt_g1", "threadId": "rcpt_g1"}])
+        rc, no_ledger = self.run_cli(
+            "verify-receipt",
+            "--peer-email",
+            PEER_EMAIL,
+            "--original-sent-json",
+            sent_r1_path,
+            "--expected-request-id",
+            REQ1,
+            "--search-json",
+            s_g1,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(no_ledger["census_status"], "uncertain")
+        self.assertIn("missing_trusted_ledger_for_full_census", no_ledger["census_reasons"])
+
+        # [B2b] Stub GET {id, threadId} without payload MUST fail closure census as uncertain!
+        l_b2b, _, _ = self.init_and_send_r1(ledger_name="l_b2b.json")
+        rc, vr_g1 = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b2b,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_g1,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+        )
+        self.assertEqual(rc, 0, vr_g1)
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_b2b, "--verify-receipt-json", self.write_json("vr_g1.json", vr_g1)
+        )
+        self.assertEqual(rc, 0)
+        m_stub = self.write_json("b2_stub.json", {"id": "rcpt_stub", "threadId": "rcpt_stub"})
+        s_stub = self.write_json(
+            "b2_sstub.json", [{"id": "rcpt_g1", "threadId": "rcpt_g1"}, {"id": "rcpt_stub", "threadId": "rcpt_stub"}]
+        )
+        rc, cc_stub = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b2b,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_stub,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+            "--gmail-json",
+            m_stub,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(cc_stub["census_status"], "uncertain")
+        self.assertFalse(cc_stub["closure_census_clean"])
+
+        # [B2c] Search returns 3 IDs, only 2 competing GETs passed -> uncertain (NOT conflict), record-receipt MUST NOT persist has_conflict!
+        l_b2c, _, _ = self.init_and_send_r1(ledger_name="l_b2c.json")
+        m_comp2 = self.write_json(
+            "b2_comp2.json",
+            make_receipt_gmail_json("rcpt_g2", r_subj, make_receipt_body(request_id="demo_r1_a1b2c3_receipt_2", prose="Alt.")),
+        )
+        s_3 = self.write_json(
+            "b2_s3.json",
+            [
+                {"id": "rcpt_g1", "threadId": "rcpt_g1"},
+                {"id": "rcpt_g2", "threadId": "rcpt_g2"},
+                {"id": "rcpt_g3_missing", "threadId": "rcpt_g3_missing"},
+            ],
+        )
+        rc, vr_unc = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b2c,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_3,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+            "--gmail-json",
+            m_comp2,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(vr_unc["census_status"], "uncertain")
+        self.assertEqual(vr_unc["dedup_status"], "uncertain")
+        self.assertTrue(vr_unc["competing_candidates_observed"])
+        rc, rr_unc = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_b2c, "--verify-receipt-json", self.write_json("vr_unc.json", vr_unc)
+        )
+        self.assertEqual(rc, 2)
+        rc, st_b2c = self.run_cli("ledger", "show", "--ledger", l_b2c)
+        self.assertFalse(st_b2c["ledger"]["has_conflict"])
+
+        # [B3] Wrong-ledger closure census rejected by begin-closure; review R1 zero-receipt non_review_or_r5_p5 rejected; begin-cancel -> finalize-closure rejected!
+        l_b3_other, _, _ = self.init_and_send_r1(ledger_name="l_b3_other.json")
+        rc, vr_other = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b3_other,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_g1,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+        )
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_b3_other, "--verify-receipt-json", self.write_json("vr_oth.json", vr_other)
+        )
+        self.assertEqual(rc, 0)
+        rc, cc_other = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b3_other,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_g1,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 0)
+        # Mutate cc_other to pretend it came from a different request_id
+        cc_wrong = dict(cc_other)
+        cc_wrong["target_request_id"] = "other_req_001122"
+        cc_wrong["ledger_binding"] = dict(cc_other["ledger_binding"], expected_request_id="other_req_001122")
+        cc_wrong_p = self.write_json("cc_wrong.json", cc_wrong)
+        rc, _ = self.run_cli(
+            "ledger",
+            "begin-closure",
+            "--ledger",
+            l_b2b,
+            "--closure-kind",
+            "approved_review",
+            "--notice-state",
+            "skipped_by_user",
+            "--closure-census-json",
+            cc_wrong_p,
+        )
+        self.assertEqual(rc, 2)
+
+        # R1 review task with 0 receipts attempting non_review_or_r5_p5 MUST fail!
+        l_r1_zero, _, _ = self.init_and_send_r1(ledger_name="l_r1_zero.json")
+        rc, _ = self.run_cli(
+            "ledger",
+            "begin-closure",
+            "--ledger",
+            l_r1_zero,
+            "--closure-kind",
+            "non_review_or_r5_p5",
+            "--notice-state",
+            "not_applicable",
+        )
+        self.assertEqual(rc, 2)
+
+        # begin-cancel followed by finalize-closure MUST fail!
+        rc, _ = self.run_cli("ledger", "begin-cancel", "--ledger", l_r1_zero)
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "commit-poller", "--ledger", l_r1_zero, "--action", "killed")
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "finalize-closure", "--ledger", l_r1_zero)
+        self.assertEqual(rc, 2)
+        rc, _ = self.run_cli("ledger", "finalize-cancel", "--ledger", l_r1_zero)
+        self.assertEqual(rc, 0)
+
+        # [B4a] R1 active timer with NO R2 sent: followup_handoff MUST fail!
+        l_b4, _, _ = self.init_and_send_r1(ledger_name="l_b4.json")
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_b4, "--state", "pending_kill", "--purpose", "followup_handoff"
+        )
+        self.assertEqual(rc, 2)
+
+        # [B4b] no-reply request MUST NOT mount a poller!
+        l_nr_pol = str(self.root / "l_nr_pol.json")
+        rc, _ = self.run_cli(
+            "ledger",
+            "init",
+            "--ledger",
+            l_nr_pol,
+            "--task-slug",
+            "oneway_task",
+            "--task-kind",
+            "non_review",
+            "--owner-conversation-id",
+            CONV_ID,
+            "--peer-agent-id",
+            "dot",
+            "--peer-email",
+            PEER_EMAIL,
+            "--owner-email",
+            OWNER_EMAIL,
+            "--dispatch-date-minus-1d",
+            "2026/12/24",
+        )
+        self.assertEqual(rc, 0)
+        nr_req = "oneway_r1_aa11bb"
+        rc, _ = self.run_cli(
+            "ledger", "begin-send", "--ledger", l_nr_pol, "--request-id", nr_req, "--mode", "new", "--reply-policy", "no-reply"
+        )
+        self.assertEqual(rc, 0)
+        nr_subj = "[DISPATCH][oneway_task] One-way task"
+        nr_body = make_request_body(slug="oneway_task", request_id=nr_req, mode="new", reply_policy="no-reply")
+        nr_sent = self.write_json("nr_sent.json", make_sent_gmail_json("msg_nr_1", nr_subj, nr_body))
+        rc, vs_nr = self.run_cli(
+            "verify-sent",
+            "--gmail-json",
+            nr_sent,
+            "--expected-from-email",
+            OWNER_EMAIL,
+            "--expected-to-email",
+            PEER_EMAIL,
+            "--expected-subject",
+            nr_subj,
+            "--expected-task-slug",
+            "oneway_task",
+            "--expected-request-id",
+            nr_req,
+            "--expected-from",
+            "antigravity",
+            "--expected-to",
+            "dot",
+            "--expected-mode",
+            "new",
+            "--expected-reply-policy",
+            "no-reply",
+        )
+        self.assertEqual(rc, 0, vs_nr)
+        rc, _ = self.run_cli(
+            "ledger", "record-send", "--ledger", l_nr_pol, "--verify-sent-json", self.write_json("vs_nr.json", vs_nr)
+        )
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_nr_pol, "--state", "pending_mount", "--purpose", "initial_delay"
+        )
+        self.assertEqual(rc, 2)
+
+        # [B4c] pending_mount in flight -> begin-cancel -> finalize-cancel MUST block until reconciled; late mounted MUST fail!
+        l_inflight, _, _ = self.init_and_send_r1(ledger_name="l_inflight.json", mount_poller=False)
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_inflight, "--state", "pending_mount", "--purpose", "initial_delay"
+        )
+        self.assertEqual(rc, 0)
+        # Cannot overwrite in-flight pending_mount!
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_inflight, "--state", "pending_mount", "--purpose", "initial_delay"
+        )
+        self.assertEqual(rc, 2)
+        rc, _ = self.run_cli("ledger", "begin-cancel", "--ledger", l_inflight)
+        self.assertEqual(rc, 0)
+        # Late mounted during cancel_requested MUST fail!
+        rc, _ = self.run_cli(
+            "ledger",
+            "commit-poller",
+            "--ledger",
+            l_inflight,
+            "--action",
+            "mounted",
+            "--poller-task-id",
+            "task-late-mount",
+            "--poller-phase",
+            "initial_delay",
+        )
+        self.assertEqual(rc, 2)
+        # finalize-cancel MUST block while pending_mount is unresolved!
+        rc, _ = self.run_cli("ledger", "finalize-cancel", "--ledger", l_inflight)
+        self.assertEqual(rc, 2)
+        # Reconcile via commit-poller killed, then finalize-cancel succeeds; late mounted after cancelled STILL fails!
+        rc, _ = self.run_cli("ledger", "commit-poller", "--ledger", l_inflight, "--action", "killed")
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "finalize-cancel", "--ledger", l_inflight)
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli(
+            "ledger",
+            "commit-poller",
+            "--ledger",
+            l_inflight,
+            "--action",
+            "mounted",
+            "--poller-task-id",
+            "task-late-mount-2",
+            "--poller-phase",
+            "initial_delay",
+        )
+        self.assertEqual(rc, 2)
+
+        # [B4d] Stage A conflict -> Stage B read-only observation allowed; new rounds & closure remain blocked!
+        l_conf, _, _ = self.init_and_send_r1(ledger_name="l_conf.json")
+        s_conf = self.write_json("s_conf.json", [{"id": "rcpt_g1", "threadId": "rcpt_g1"}, {"id": "rcpt_g2", "threadId": "rcpt_g2"}])
+        rc, vr_conf = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_conf,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_conf,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_good,
+            "--gmail-json",
+            m_comp2,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(vr_conf["census_status"], "clean")
+        self.assertEqual(vr_conf["dedup_status"], "conflict")
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_conf, "--verify-receipt-json", self.write_json("vr_conf.json", vr_conf)
+        )
+        self.assertEqual(rc, 0)
+        # Stage A -> Stage B read-only observation allowed
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_conf, "--state", "pending_mount", "--purpose", "recurring_cron"
+        )
+        self.assertEqual(rc, 0)
+        # New round send stays blocked under conflict fence
+        rc, _ = self.run_cli(
+            "ledger", "begin-send", "--ledger", l_conf, "--request-id", REQ2, "--mode", "followup", "--reply-policy", "reply-once"
+        )
+        self.assertEqual(rc, 2)
+
+        # [B2d] Unverified seen_message_ids from R1 MUST NOT be skipped in R2 census, while verified R1 accepted receipt IS skippable!
+        l_b2d, _, _ = self.init_and_send_r1(ledger_name="l_b2d.json")
+        m_r1_cr = self.write_json(
+            "b2d_r1_cr.json",
+            make_receipt_gmail_json("rcpt_r1_ok", r_subj, make_receipt_body(verdict_line="review_verdict: changes_requested")),
+        )
+        m_r1_bad = self.write_json(
+            "b2d_r1_bad.json",
+            make_receipt_gmail_json("rcpt_r1_bad", "[DISPATCH][wrong_slug] Junk [receipt]", make_receipt_body(slug="wrong_slug")),
+        )
+        s_r1_both = self.write_json(
+            "b2d_sr1.json", [{"id": "rcpt_r1_ok", "threadId": "rcpt_r1_ok"}, {"id": "rcpt_r1_bad", "threadId": "rcpt_r1_bad"}]
+        )
+        rc, vr_r1_both = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b2d,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_r1_both,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_r1_cr,
+            "--gmail-json",
+            m_r1_bad,
+        )
+        self.assertEqual(rc, 0, vr_r1_both)
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_b2d, "--verify-receipt-json", self.write_json("vr_b2d_r1.json", vr_r1_both)
+        )
+        self.assertEqual(rc, 0)
+        # Advance to R2
+        rc, _ = self.run_cli(
+            "ledger", "begin-send", "--ledger", l_b2d, "--request-id", REQ2, "--mode", "followup", "--reply-policy", "reply-once"
+        )
+        self.assertEqual(rc, 0)
+        subj2 = f"[DISPATCH][{TASK_SLUG}] Round 2 review"
+        body2 = make_request_body(request_id=REQ2, mode="followup")
+        s2_p = self.write_json("b2d_sent_r2.json", make_sent_gmail_json("msg_b2d_r2", subj2, body2))
+        rc, vs2 = self.run_cli(
+            "verify-sent",
+            "--gmail-json",
+            s2_p,
+            "--expected-from-email",
+            OWNER_EMAIL,
+            "--expected-to-email",
+            PEER_EMAIL,
+            "--expected-subject",
+            subj2,
+            "--expected-task-slug",
+            TASK_SLUG,
+            "--expected-request-id",
+            REQ2,
+            "--expected-from",
+            "antigravity",
+            "--expected-to",
+            "dot",
+            "--expected-mode",
+            "followup",
+            "--expected-reply-policy",
+            "reply-once",
+        )
+        self.assertEqual(rc, 0, vs2)
+        rc, _ = self.run_cli(
+            "ledger", "record-send", "--ledger", l_b2d, "--verify-sent-json", self.write_json("vs_b2d_r2.json", vs2)
+        )
+        self.assertEqual(rc, 0)
+        # Search in R2 sees [rcpt_r2_ok, rcpt_r1_ok, rcpt_r1_bad]. Passing ONLY rcpt_r2_ok MUST fail (rcpt_r1_bad not skipped!),
+        # whereas passing [rcpt_r2_ok, rcpt_r1_bad] skips verified rcpt_r1_ok and succeeds!
+        r2_subj = f"[DISPATCH][{TASK_SLUG}] Round 2 review [receipt]"
+        m_r2_ok = self.write_json(
+            "b2d_r2_ok.json",
+            make_receipt_gmail_json("rcpt_r2_ok", r2_subj, make_receipt_body(request_id="demo_r2_d4e5f6_receipt", in_reply_to=REQ2, mode="followup")),
+        )
+        s_r2_all = self.write_json(
+            "b2d_sr2.json",
+            [
+                {"id": "rcpt_r2_ok", "threadId": "rcpt_r2_ok"},
+                {"id": "rcpt_r1_ok", "threadId": "rcpt_r1_ok"},
+                {"id": "rcpt_r1_bad", "threadId": "rcpt_r1_bad"},
+            ],
+        )
+        rc, vr_r2_miss = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b2d,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_r2_all,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_r2_ok,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(vr_r2_miss["census_status"], "uncertain")
+        self.assertTrue(any("rcpt_r1_bad" in r for r in vr_r2_miss["census_reasons"]))
+        rc, vr_r2_ok = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b2d,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_r2_all,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_r2_ok,
+            "--gmail-json",
+            m_r1_bad,
+        )
+        self.assertEqual(rc, 0, vr_r2_ok)
+        self.assertEqual(vr_r2_ok["census_status"], "clean")
+
+        # [B3 non_review_or_r5_p5 positive] Opt-in source_verified non_review task CAN close cleanly with not_applicable!
+        l_nr_sv, _, _ = self.init_and_send_r1(ledger_name="l_nr_sv.json", task_kind="non_review", opt_in=True, enable_cond_stop=False)
+        m_nr = self.write_json(
+            "b3_nr.json", make_receipt_gmail_json("rcpt_nr", r_subj, make_receipt_body(verdict_line="", prose="PONG OK"))
+        )
+        s_nr = self.write_json("b3_snr.json", [{"id": "rcpt_nr", "threadId": "rcpt_nr"}])
+        rc, vr_nr = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_nr_sv,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_nr,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_nr,
+        )
+        self.assertEqual(rc, 0, vr_nr)
+        self.assertEqual(vr_nr["sole_receipt"]["source_trust"], "source_verified")
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_nr_sv, "--verify-receipt-json", self.write_json("vr_nr.json", vr_nr)
+        )
+        self.assertEqual(rc, 0)
+        rc, cc_nr = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_nr_sv,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_nr,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_nr,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 0, cc_nr)
+        self.assertEqual(cc_nr["closure_census_kind"], "non_review_or_r5_p5")
+        rc, _ = self.run_cli(
+            "ledger",
+            "begin-closure",
+            "--ledger",
+            l_nr_sv,
+            "--closure-kind",
+            "non_review_or_r5_p5",
+            "--notice-state",
+            "not_applicable",
+            "--closure-census-json",
+            self.write_json("cc_nr.json", cc_nr),
+        )
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "commit-poller", "--ledger", l_nr_sv, "--action", "killed")
+        self.assertEqual(rc, 0)
+        rc, fin_nr = self.run_cli("ledger", "finalize-closure", "--ledger", l_nr_sv)
+        self.assertEqual(rc, 0, fin_nr)
+        self.assertEqual(fin_nr["task_state"], "closed")
 
 
 if __name__ == "__main__":

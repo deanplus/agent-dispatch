@@ -896,6 +896,121 @@ def check_conditional_poller_auth(ledger: dict[str, Any], target_request_id: str
     return True, "ok"
 
 
+def is_complete_gmail_get(mobj: Any) -> bool:
+    """Verify structural completeness of a gmail readonly get --json response (reject search stubs)."""
+    if not isinstance(mobj, dict):
+        return False
+    if not isinstance(mobj.get("labelIds"), list):
+        return False
+    payload = mobj.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    hdrs = payload.get("headers")
+    if not isinstance(hdrs, list) or len(hdrs) == 0:
+        return False
+    has_body = isinstance(payload.get("body"), dict)
+    has_parts = isinstance(payload.get("parts"), list) and len(payload.get("parts")) > 0
+    return has_body or has_parts
+
+
+def validate_bound_verify_receipt(
+    vr: Any,
+    ledger: dict[str, Any],
+    *,
+    require_clean: bool = True,
+    require_no_conflict: bool = True,
+    require_early_stop: bool = False,
+    expected_closure_kind: str | None = None,
+    require_poller_binding: bool = False,
+) -> list[str]:
+    """Single shared proof validator tying verify-receipt output to the exact target ledger state."""
+    errs: list[str] = []
+    if not isinstance(vr, dict):
+        return ["verify-receipt JSON must be an object"]
+
+    cur_req = ledger.get("current_request_id")
+    if not cur_req:
+        return ["ledger has no active current_request_id"]
+
+    binding = vr.get("ledger_binding")
+    if not isinstance(binding, dict):
+        return ["verify-receipt output missing ledger_binding (must run with --ledger)"]
+
+    poller = ledger.get("poller") or {}
+    bound_checks = [
+        ("task_slug", binding.get("task_slug"), ledger.get("task_slug")),
+        ("owner_conversation_id", binding.get("owner_conversation_id"), ledger.get("owner_conversation_id")),
+        ("peer_email", (binding.get("peer_email") or "").lower(), (ledger.get("peer_email") or "").lower()),
+        ("round", binding.get("round"), ledger.get("current_round")),
+        ("expected_request_id", binding.get("expected_request_id"), cur_req),
+        ("target_request_id", vr.get("target_request_id"), cur_req),
+    ]
+    if require_poller_binding:
+        bound_checks.extend(
+            [
+                ("generation", binding.get("generation"), ledger.get("generation")),
+                ("poller_task_id", binding.get("poller_task_id"), poller.get("poller_task_id")),
+                ("poller_phase", binding.get("poller_phase"), poller.get("poller_phase")),
+            ]
+        )
+    for name, actual, expected in bound_checks:
+        if actual is None or expected is None or actual != expected:
+            errs.append(f"verify-receipt binding mismatch on {name}: {actual!r} != {expected!r}")
+
+    if require_clean:
+        if vr.get("census_status") != "clean" or vr.get("census_reasons"):
+            errs.append(
+                f"verify-receipt census not clean: status={vr.get('census_status')!r} reasons={vr.get('census_reasons')!r}"
+            )
+
+    if require_no_conflict:
+        if vr.get("dedup_status") == "conflict":
+            errs.append("verify-receipt reported competing-receipt conflict")
+        if vr.get("ok") is not True:
+            errs.append(f"verify-receipt ok != true: errors={vr.get('errors')!r}")
+
+    rrec = (ledger.get("receipts") or {}).get(cur_req)
+    sole = vr.get("sole_receipt")
+
+    if require_early_stop:
+        if vr.get("early_poller_stop_eligible") is not True:
+            errs.append(f"verify-receipt early_poller_stop_eligible != true: {vr.get('early_stop_reasons')!r}")
+        if ledger.get("task_kind") != "review":
+            errs.append(f"early stop requires task_kind=review, got {ledger.get('task_kind')!r}")
+        if not isinstance(rrec, dict) or not rrec.get("accepted_message_id") or not rrec.get("accepted_digest"):
+            errs.append("early stop requires accepted receipt persisted in ledger BEFORE kill")
+        else:
+            if rrec.get("review_verdict") != "approved":
+                errs.append(f"persisted receipt verdict is not approved: {rrec.get('review_verdict')!r}")
+            if rrec.get("transport_auth_passed") is not True:
+                errs.append("persisted receipt failed mx.google.com transport auth; early stop forbidden")
+            if not isinstance(sole, dict) or sole.get("message_id") != rrec["accepted_message_id"] or sole.get("content_sha256") != rrec["accepted_digest"]:
+                errs.append("verify-receipt sole_receipt does not match persisted accepted receipt ID/digest")
+            elif sole.get("transport_auth_passed") is not True or sole.get("review_verdict") != "approved":
+                errs.append("verify-receipt sole_receipt failed approved/transport_auth_passed checks")
+        auth_ok, auth_reason = check_conditional_poller_auth(ledger, cur_req)
+        if not auth_ok:
+            errs.append(f"early stop unauthorized: {auth_reason}")
+
+    if expected_closure_kind is not None:
+        if vr.get("closure_census_clean") is not True:
+            errs.append(
+                f"verify-receipt closure_census_clean != true: {vr.get('closure_census_reasons')!r}"
+            )
+        if vr.get("closure_census_kind") != expected_closure_kind:
+            errs.append(
+                f"verify-receipt closure_census_kind={vr.get('closure_census_kind')!r} != expected {expected_closure_kind!r}"
+            )
+        if vr.get("dedup_status") != "duplicate_accepted":
+            errs.append(f"closure census requires dedup_status=duplicate_accepted, got {vr.get('dedup_status')!r}")
+        if not isinstance(rrec, dict) or not rrec.get("accepted_message_id") or not rrec.get("accepted_digest"):
+            errs.append("ledger missing persisted accepted receipt for closure census")
+        elif not isinstance(sole, dict) or sole.get("message_id") != rrec["accepted_message_id"] or sole.get("content_sha256") != rrec["accepted_digest"]:
+            errs.append("closure census sole_receipt does not match ledger accepted ID/digest")
+
+    return errs
+
+
 def cmd_verify_receipt(args: argparse.Namespace) -> None:
     peer_email = args.peer_email.strip().lower()
     if "@" not in peer_email:
@@ -1004,6 +1119,9 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
             continue
         loaded_msgs[mid] = mobj
         loaded_raw_canonical[mid] = canon
+        if not is_complete_gmail_get(mobj):
+            census_reasons.append(f"incomplete_gmail_get_payload:{mid}")
+            errors.append(f"incomplete Gmail GET payload (missing labelIds/payload/headers) for {mid}")
 
     # 1-to-1 Search Census Reconciliation (B2)
     census_status = "uncertain"
@@ -1011,6 +1129,8 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
     if not args.search_json:
         census_reasons.append("single_message_debug_no_search_census")
     else:
+        if ledger is None:
+            census_reasons.append("missing_trusted_ledger_for_full_census")
         if args.search_max is None or args.search_max <= 0:
             census_reasons.append("missing_or_invalid_search_max")
         if not target_request_id or evidence_errors:
@@ -1042,16 +1162,19 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
                 if args.failed_fetch_id:
                     census_reasons.append(f"failed_fetch_ids:{sorted(set(args.failed_fetch_id))}")
 
-                # Historical-round verified message IDs bound to a DIFFERENT in_reply_to
+                # B2(d): Skip ONLY verified receipts bound to a DIFFERENT historical in_reply_to (never raw seen_message_ids!)
                 historical_other_ids: set[str] = set()
                 if ledger is not None and target_request_id:
                     for rid, rrec in (ledger.get("receipts") or {}).items():
                         if rid == target_request_id or not isinstance(rrec, dict):
                             continue
-                        if rrec.get("accepted_message_id"):
+                        if rrec.get("status") not in {"awaiting_user", "completed", "conflict"}:
+                            continue
+                        if rrec.get("accepted_message_id") and rrec.get("accepted_digest"):
                             historical_other_ids.add(rrec["accepted_message_id"])
-                        for smid in rrec.get("seen_message_ids") or []:
-                            historical_other_ids.add(smid)
+                        for c_item in rrec.get("conflicts") or []:
+                            if isinstance(c_item, dict) and c_item.get("message_id") and c_item.get("content_sha256"):
+                                historical_other_ids.add(c_item["message_id"])
 
                 search_set = set(search_ids)
                 loaded_set = set(loaded_msgs.keys())
@@ -1212,8 +1335,16 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
     has_existing_conflict = bool(
         isinstance(ledger_receipt, dict) and ledger_receipt.get("status") == "conflict"
     ) or bool(ledger and ledger.get("has_conflict"))
+    competing_candidates_observed = len(pairs) > 1
 
-    if len(pairs) > 1 or has_existing_conflict:
+    # B2(c): Incomplete/uncertain census NEVER escalates to permanent conflict; report uncertain instead
+    if census_status != "clean" and args.search_json:
+        dedup_status = "uncertain"
+        if competing_candidates_observed:
+            errors.append(
+                f"uncertain census observed multiple candidates for {target_request_id!r} (not marking permanent conflict): {sorted(pairs.keys())}"
+            )
+    elif competing_candidates_observed or has_existing_conflict:
         dedup_status = "conflict"
         errors.append(f"competing receipts detected for {target_request_id!r}: {sorted(pairs.keys())}")
     elif len(pairs) == 1:
@@ -1263,14 +1394,17 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
     if not early_stop_reasons:
         early_poller_stop_eligible = True
 
-    # Compute closure_census_clean (B2 --closure-census)
+    # Compute closure_census_clean & closure_census_kind (B2 + B3 --closure-census)
     closure_census_clean = False
+    closure_census_kind: str | None = None
     closure_census_reasons: list[str] = []
     if args.closure_census:
         if census_status != "clean":
             closure_census_reasons.append(f"census_not_clean:{census_status}")
         if dedup_status == "conflict":
             closure_census_reasons.append("conflict_detected")
+        if any(m["classification"] == "invalid" for m in evaluated):
+            closure_census_reasons.append("invalid_candidate_present_in_batch")
         if ledger is None or not isinstance(ledger_receipt, dict):
             closure_census_reasons.append("missing_ledger_accepted_receipt")
         else:
@@ -1278,14 +1412,43 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
             acc_dig = ledger_receipt.get("accepted_digest")
             if not acc_mid or not acc_dig:
                 closure_census_reasons.append("ledger_missing_accepted_id_or_digest")
-            elif ledger_receipt.get("review_verdict") != "approved":
-                closure_census_reasons.append("ledger_accepted_receipt_not_approved")
             elif sole_receipt is None:
                 closure_census_reasons.append("accepted_receipt_missing_from_fresh_census")
             elif sole_receipt["message_id"] != acc_mid or sole_receipt["content_sha256"] != acc_dig:
                 closure_census_reasons.append("fresh_receipt_does_not_match_accepted_id_or_digest")
+            else:
+                tk = ledger.get("task_kind")
+                cur_r = int(ledger.get("current_round") or 0)
+                if tk == "review" and ledger_receipt.get("review_verdict") == "approved" and sole_receipt.get("review_verdict") == "approved":
+                    closure_census_kind = "approved_review"
+                elif tk == "non_review" and ledger_receipt.get("source_trust") == "source_verified" and sole_receipt.get("source_trust") == "source_verified":
+                    closure_census_kind = "non_review_or_r5_p5"
+                elif (
+                    tk == "review"
+                    and cur_r == 5
+                    and ledger_receipt.get("source_trust") == "source_verified"
+                    and sole_receipt.get("source_trust") == "source_verified"
+                    and ledger_receipt.get("review_verdict") != "approved"
+                ):
+                    closure_census_kind = "non_review_or_r5_p5"
+                else:
+                    closure_census_reasons.append("accepted_receipt_not_eligible_for_terminal_closure")
         if not closure_census_reasons:
             closure_census_clean = True
+
+    ledger_binding = None
+    if ledger is not None:
+        poller = ledger.get("poller") or {}
+        ledger_binding = {
+            "task_slug": ledger.get("task_slug"),
+            "owner_conversation_id": ledger.get("owner_conversation_id"),
+            "peer_email": ledger.get("peer_email"),
+            "generation": ledger.get("generation"),
+            "round": ledger.get("current_round"),
+            "expected_request_id": target_request_id,
+            "poller_task_id": poller.get("poller_task_id"),
+            "poller_phase": poller.get("poller_phase"),
+        }
 
     # Overall ok: true when no fatal evidence/conflict errors and (for closure-census, clean; for single debug, all passed messages valid)
     if args.closure_census:
@@ -1299,12 +1462,15 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
         {
             "ok": ok,
             "target_request_id": target_request_id,
+            "ledger_binding": ledger_binding,
             "census_status": census_status,
             "census_reasons": census_reasons,
             "dedup_status": dedup_status,
+            "competing_candidates_observed": competing_candidates_observed,
             "early_poller_stop_eligible": early_poller_stop_eligible,
             "early_stop_reasons": early_stop_reasons,
             "closure_census_clean": closure_census_clean,
+            "closure_census_kind": closure_census_kind,
             "closure_census_reasons": closure_census_reasons,
             "sole_receipt": sole_receipt,
             "messages": evaluated,
@@ -1352,6 +1518,7 @@ def cmd_ledger_init(args: argparse.Namespace) -> None:
         "task_state": "active",
         "has_conflict": False,
         "terminal_closure_intent": "not_applicable",
+        "terminal_closure_purpose": "none",
         "closure_notice_state": "not_applicable",
         "closure_request_id": None,
         "closure_notice_message_id": None,
@@ -1363,6 +1530,9 @@ def cmd_ledger_init(args: argparse.Namespace) -> None:
         "poller": {
             "poller_task_id": None,
             "poller_phase": "none",
+            "poller_round": None,
+            "poller_request_id": None,
+            "last_mounted_request_id": None,
             "listener_cleanup_state": "not_mounted",
             "poller_stop_reason": "none",
             "dispatch_date_minus_1d": args.dispatch_date_minus_1d,
@@ -1392,6 +1562,8 @@ def cmd_ledger_begin_send(args: argparse.Namespace) -> None:
         errs.append(f"cannot send when task_state={ledger['task_state']!r}")
     if ledger.get("terminal_closure_intent") != "not_applicable":
         errs.append(f"cannot begin round send while terminal_closure_intent={ledger.get('terminal_closure_intent')!r}")
+    if (ledger.get("poller_transition") or {}).get("state") != "idle":
+        errs.append("cannot begin round send while poller_transition is in flight")
     if ledger.get("has_conflict"):
         errs.append("hard conflict fence active: automatic/new round send blocked")
     if not RE_REQ_ID.fullmatch(args.request_id) or not RE_NONCE_SUFFIX.search(args.request_id):
@@ -1418,15 +1590,22 @@ def cmd_ledger_begin_send(args: argparse.Namespace) -> None:
             errs.append("mode=followup requires an existing dispatched round for task_slug")
         if cur_round >= 5:
             errs.append(f"round cap reached (current_round={cur_round}, max=5); cannot advance to round 6")
-        # If continuing after approved_awaiting_user, require verified fresh census of old round (B4)
+        # B3 & B4: Continuing after approved_awaiting_user requires full bound fresh census matching accepted receipt!
         poller = ledger.get("poller") or {}
         if poller.get("poller_stop_reason") == "approved_awaiting_user":
             if not args.old_round_census_json:
-                errs.append("followup from approved_awaiting_user requires --old-round-census-json confirming clean census")
+                errs.append("followup from approved_awaiting_user requires --old-round-census-json confirming clean bound census")
             else:
                 cen = load_json_file(args.old_round_census_json)
-                if not (isinstance(cen, dict) and cen.get("census_status") == "clean" and cen.get("dedup_status") != "conflict"):
-                    errs.append("old-round census not clean or conflict detected")
+                errs.extend(
+                    validate_bound_verify_receipt(
+                        cen,
+                        ledger,
+                        require_clean=True,
+                        require_no_conflict=True,
+                        expected_closure_kind="approved_review",
+                    )
+                )
         next_round = cur_round + 1
 
     if errs:
@@ -1546,8 +1725,12 @@ def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
     errs: list[str] = []
     if ledger["task_state"] != "active":
         errs.append(f"cannot begin poller transition when task_state={ledger['task_state']!r}")
-    if ledger.get("has_conflict"):
-        errs.append("hard conflict fence active: use begin-cancel for trusted user cancel_task cleanup")
+    if ledger.get("terminal_closure_intent") != "not_applicable" or ledger.get("cancel_requested"):
+        errs.append("cannot begin poller transition while closure or cancel intent is active")
+
+    pt = ledger.get("poller_transition") or {}
+    if pt.get("state") != "idle":
+        errs.append(f"cannot overwrite in-flight poller_transition state={pt.get('state')!r} purpose={pt.get('purpose')!r}")
 
     cur_req = ledger.get("current_request_id")
     cur_round = int(ledger["current_round"])
@@ -1558,43 +1741,86 @@ def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
     purpose = args.purpose  # initial_delay | recurring_cron | early_approved_stop | followup_handoff
     target_poller_id = args.target_poller_id
     target_phase = args.target_phase
+    poller = ledger.get("poller") or {}
+
+    # Under conflict fence, allow ONLY Stage A -> Stage B read-only observation mount of the same round; block all else
+    is_stage_a_to_b_obs = (
+        state == "pending_mount"
+        and purpose == "recurring_cron"
+        and poller.get("poller_phase") == "initial_delay"
+        and poller.get("poller_round") == cur_round
+        and poller.get("poller_request_id") == cur_req
+    )
+    if ledger.get("has_conflict") and not is_stage_a_to_b_obs:
+        errs.append("hard conflict fence active: only read-only Stage A->B observation or begin-cancel permitted")
 
     if state == "pending_mount":
         if purpose not in {"initial_delay", "recurring_cron"}:
             errs.append(f"pending_mount requires purpose in {{initial_delay, recurring_cron}}, got {purpose!r}")
         if not target_phase:
             target_phase = purpose
+        if cur_req and cur_req in ledger["sent_requests"]:
+            rp = (ledger["sent_requests"][cur_req].get("headers") or {}).get("reply_policy")
+            if rp != "reply-once":
+                errs.append(f"cannot mount poller for reply_policy={rp!r} (requires reply-once)")
         if purpose == "initial_delay":
             new_gen = int(ledger["generation"]) + 1
-            if ledger["poller"].get("poller_task_id") and ledger["poller"].get("listener_cleanup_state") == "active":
+            if poller.get("poller_task_id") and poller.get("listener_cleanup_state") == "active":
                 errs.append("old poller still active; execute pending_kill before mounting new initial_delay")
-        else:
+            if cur_req and poller.get("last_mounted_request_id") == cur_req:
+                errs.append(f"initial_delay already mounted for request_id={cur_req!r}; use recurring_cron for Stage B")
+        else:  # recurring_cron (Stage A -> Stage B of same round ONLY)
             new_gen = int(ledger["generation"])
             if new_gen < 1:
                 errs.append("recurring_cron requires existing round generation >= 1")
+            if poller.get("listener_cleanup_state") != "active" or poller.get("poller_phase") != "initial_delay":
+                errs.append(
+                    f"recurring_cron requires active Stage A initial_delay, got state={poller.get('listener_cleanup_state')!r} phase={poller.get('poller_phase')!r}"
+                )
+            if poller.get("poller_round") != cur_round or poller.get("poller_request_id") != cur_req:
+                errs.append("recurring_cron must belong to the same round/request_id as active Stage A")
     else:  # pending_kill
         if purpose not in {"early_approved_stop", "followup_handoff"}:
             errs.append(f"pending_kill requires purpose in {{early_approved_stop, followup_handoff}}, got {purpose!r}")
         new_gen = int(ledger["generation"])
         if not target_poller_id:
-            target_poller_id = ledger["poller"].get("poller_task_id")
-        if not target_poller_id:
-            errs.append("pending_kill requires active target_poller_id")
-        elif ledger["poller"].get("poller_task_id") and target_poller_id != ledger["poller"].get("poller_task_id"):
+            target_poller_id = poller.get("poller_task_id")
+        if not target_poller_id or poller.get("listener_cleanup_state") != "active":
+            errs.append("pending_kill requires an active owned target_poller_id")
+        elif poller.get("poller_task_id") and target_poller_id != poller.get("poller_task_id"):
             errs.append(
-                f"target_poller_id {target_poller_id!r} != ledger owned poller_task_id {ledger['poller'].get('poller_task_id')!r}"
+                f"target_poller_id {target_poller_id!r} != ledger owned poller_task_id {poller.get('poller_task_id')!r}"
             )
         if purpose == "early_approved_stop":
-            # B4: accepted receipt MUST already be persisted before kill!
-            rrec = (ledger.get("receipts") or {}).get(cur_req or "")
-            if not (isinstance(rrec, dict) and rrec.get("accepted_message_id") and rrec.get("accepted_digest") and rrec.get("review_verdict") == "approved"):
-                errs.append("early_approved_stop requires accepted approved receipt persisted in ledger BEFORE kill")
-            if cur_req:
-                auth_ok, auth_reason = check_conditional_poller_auth(ledger, cur_req)
-                if not auth_ok:
-                    errs.append(f"early_approved_stop unauthorized: {auth_reason}")
+            # B1 + B4: require bound verify-receipt JSON proving clean census + transport_auth_passed + pre-auth + persisted accepted receipt
+            if poller.get("poller_phase") != "recurring_cron":
+                errs.append(
+                    f"early_approved_stop pending_kill is for active Stage B recurring_cron (use stage_a_skipped_approved for Stage A); got {poller.get('poller_phase')!r}"
+                )
+            if poller.get("poller_round") != cur_round or poller.get("poller_request_id") != cur_req:
+                errs.append("early_approved_stop timer does not belong to current round/request_id")
+            if not args.verify_receipt_json:
+                errs.append("early_approved_stop requires --verify-receipt-json bound to current ledger and accepted receipt")
+            else:
+                vr = load_json_file(args.verify_receipt_json)
+                errs.extend(
+                    validate_bound_verify_receipt(
+                        vr,
+                        ledger,
+                        require_clean=True,
+                        require_no_conflict=True,
+                        require_early_stop=True,
+                        require_poller_binding=True,
+                    )
+                )
         elif purpose == "followup_handoff":
-            # Dot R3 Hint 1: verify Round N+1 SENT evidence is already persisted (supports recovery after sent before pending_kill)
+            # B4: require active poller belongs to a STRICTLY EARLIER round AND successor round has verified SENT evidence
+            p_round = poller.get("poller_round")
+            p_req = poller.get("poller_request_id")
+            if p_round is None or cur_round <= int(p_round) or p_req == cur_req:
+                errs.append(
+                    f"followup_handoff requires successor round > active poller_round (current_round={cur_round}, poller_round={p_round!r})"
+                )
             srec = ledger["sent_requests"].get(cur_req or "")
             if not (isinstance(srec, dict) and srec.get("next_round_sent_state") == "sent" and srec.get("sent_label_verified") is True):
                 errs.append("followup_handoff requires verified Round N+1 SENT evidence in ledger")
@@ -1619,10 +1845,16 @@ def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
 def cmd_ledger_commit_poller(args: argparse.Namespace) -> None:
     ledger = require_ledger(args.ledger)
     pt = ledger.get("poller_transition") or {}
+    poller = ledger.get("poller") or {}
     errs: list[str] = []
+
+    if ledger["task_state"] != "active":
+        emit({"ok": False, "errors": [f"cannot commit-poller when task_state={ledger['task_state']!r}"]}, 2)
 
     action = args.action  # mounted | killed | stage_a_skipped_approved | failed
     if action == "mounted":
+        if ledger.get("cancel_requested") or ledger.get("terminal_closure_intent") != "not_applicable":
+            errs.append("cannot commit mounted poller while cancel or closure intent is active")
         if pt.get("state") != "pending_mount":
             errs.append(f"commit-poller mounted requires pending_mount, got {pt.get('state')!r}")
         if not args.poller_task_id:
@@ -1631,24 +1863,29 @@ def cmd_ledger_commit_poller(args: argparse.Namespace) -> None:
             errs.append("commit-poller mounted requires --poller-phase initial_delay|recurring_cron")
         if pt.get("target_phase") and args.poller_phase != pt.get("target_phase"):
             errs.append(f"poller_phase {args.poller_phase!r} != transition target_phase {pt.get('target_phase')!r}")
+        if pt.get("round") != ledger.get("current_round") or pt.get("expected_request_id") != ledger.get("current_request_id"):
+            errs.append("pending_mount intent does not match current round/request_id")
         if errs:
             emit({"ok": False, "errors": errs}, 2)
 
         gen = int(pt["generation"])
         if gen < int(ledger["generation"]):
             emit({"ok": False, "errors": ["non-monotonic generation"]}, 2)
+        cur_req = ledger["current_request_id"]
+        cur_round = int(ledger["current_round"])
         ledger["generation"] = gen
-        ledger["poller"]["poller_task_id"] = args.poller_task_id
-        ledger["poller"]["poller_phase"] = args.poller_phase
-        ledger["poller"]["listener_cleanup_state"] = "active"
-        ledger["poller"]["poller_stop_reason"] = "none"
+        poller["poller_task_id"] = args.poller_task_id
+        poller["poller_phase"] = args.poller_phase
+        poller["poller_round"] = cur_round
+        poller["poller_request_id"] = cur_req
+        poller["last_mounted_request_id"] = cur_req
+        poller["listener_cleanup_state"] = "active"
+        poller["poller_stop_reason"] = "none"
         if args.max_iterations is not None:
-            ledger["poller"]["max_iterations"] = args.max_iterations
+            poller["max_iterations"] = args.max_iterations
 
         # B1 & R2 Suggestion 2: Stage A binds conditional auth ONLY if policy enabled (or explicit flag);
         # Stage A->B rebinds poller_task_id ONLY if valid auth ALREADY exists for this exact round (never fabricates!)
-        cur_req = ledger["current_request_id"]
-        cur_round = int(ledger["current_round"])
         if args.poller_phase == "initial_delay":
             if ledger.get("task_kind") == "review" and (
                 ledger.get("conditional_approved_poller_stop_policy") or args.bind_conditional_approved_stop
@@ -1676,45 +1913,69 @@ def cmd_ledger_commit_poller(args: argparse.Namespace) -> None:
                 existing_auth["poller_task_id"] = args.poller_task_id
 
     elif action == "killed":
-        # Allowed from pending_kill, terminal_closure_intent=pending, or cancel_requested
+        # Allowed from pending_kill, cancel_requested (including reconciling in-flight pending_mount!), or terminal_closure_intent=pending
         purpose = pt.get("purpose")
-        if pt.get("state") == "pending_kill":
+        if ledger.get("cancel_requested"):
+            stop_reason = "cancelled"
+        elif pt.get("state") == "pending_kill":
             if purpose == "early_approved_stop":
                 stop_reason = "approved_awaiting_user"
             else:
                 stop_reason = "followup_handoff"
-        elif ledger.get("cancel_requested"):
-            stop_reason = "cancelled"
-        elif ledger.get("terminal_closure_intent") == "pending":
+        elif ledger.get("terminal_closure_intent") == "pending" and pt.get("state") == "idle":
             stop_reason = "terminal_closure"
         else:
-            emit({"ok": False, "errors": ["commit-poller killed requires pending_kill, closure intent, or cancel intent"]}, 2)
+            emit(
+                {
+                    "ok": False,
+                    "errors": ["commit-poller killed requires pending_kill, cancel_requested, or idle closure intent"],
+                },
+                2,
+            )
 
-        ledger["poller"]["poller_task_id"] = None
-        ledger["poller"]["poller_phase"] = "none"
-        ledger["poller"]["listener_cleanup_state"] = "deleted"
-        ledger["poller"]["poller_stop_reason"] = stop_reason
+        poller["poller_task_id"] = None
+        poller["poller_phase"] = "none"
+        poller["poller_round"] = None
+        poller["poller_request_id"] = None
+        poller["listener_cleanup_state"] = "deleted"
+        poller["poller_stop_reason"] = stop_reason
 
     elif action == "stage_a_skipped_approved":
-        cur_req = ledger.get("current_request_id")
-        rrec = (ledger.get("receipts") or {}).get(cur_req or "")
-        if not (isinstance(rrec, dict) and rrec.get("accepted_message_id") and rrec.get("review_verdict") == "approved"):
-            errs.append("stage_a_skipped_approved requires persisted accepted approved receipt")
-        if cur_req:
-            auth_ok, auth_reason = check_conditional_poller_auth(ledger, cur_req)
-            if not auth_ok:
-                errs.append(f"stage_a_skipped_approved unauthorized: {auth_reason}")
+        if ledger.get("cancel_requested") or ledger.get("terminal_closure_intent") != "not_applicable":
+            errs.append("cannot execute stage_a_skipped_approved while cancel or closure intent is active")
+        if pt.get("state") != "idle":
+            errs.append(f"stage_a_skipped_approved requires idle poller_transition, got {pt.get('state')!r}")
+        if poller.get("poller_phase") != "initial_delay" or poller.get("listener_cleanup_state") != "active":
+            errs.append("stage_a_skipped_approved requires active Stage A initial_delay")
+        if poller.get("poller_round") != ledger.get("current_round") or poller.get("poller_request_id") != ledger.get("current_request_id"):
+            errs.append("active Stage A timer does not belong to current round/request_id")
+        if not args.verify_receipt_json:
+            errs.append("stage_a_skipped_approved requires --verify-receipt-json bound to current ledger and accepted receipt")
+        else:
+            vr = load_json_file(args.verify_receipt_json)
+            errs.extend(
+                validate_bound_verify_receipt(
+                    vr,
+                    ledger,
+                    require_clean=True,
+                    require_no_conflict=True,
+                    require_early_stop=True,
+                    require_poller_binding=True,
+                )
+            )
         if errs:
             emit({"ok": False, "errors": errs}, 2)
-        ledger["poller"]["poller_task_id"] = None
-        ledger["poller"]["poller_phase"] = "none"
-        ledger["poller"]["listener_cleanup_state"] = "deleted"
-        ledger["poller"]["poller_stop_reason"] = "approved_awaiting_user"
+        poller["poller_task_id"] = None
+        poller["poller_phase"] = "none"
+        poller["poller_round"] = None
+        poller["poller_request_id"] = None
+        poller["listener_cleanup_state"] = "deleted"
+        poller["poller_stop_reason"] = "approved_awaiting_user"
 
     elif action == "failed":
-        ledger["poller"]["listener_cleanup_state"] = "failed"
+        poller["listener_cleanup_state"] = "failed"
         atomic_write_json(args.ledger, ledger)
-        emit({"ok": True, "poller": ledger["poller"], "poller_transition": ledger["poller_transition"]}, 0)
+        emit({"ok": True, "poller": poller, "poller_transition": ledger["poller_transition"]}, 0)
 
     ledger["poller_transition"] = {
         "state": "idle",
@@ -1727,7 +1988,7 @@ def cmd_ledger_commit_poller(args: argparse.Namespace) -> None:
         "expected_request_id": None,
     }
     atomic_write_json(args.ledger, ledger)
-    emit({"ok": True, "poller": ledger["poller"], "generation": ledger["generation"]}, 0)
+    emit({"ok": True, "poller": poller, "generation": ledger["generation"]}, 0)
 
 
 def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
@@ -1763,13 +2024,12 @@ def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
 def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
     ledger = require_ledger(args.ledger)
     vr = load_json_file(args.verify_receipt_json)
-    if not isinstance(vr, dict):
-        emit({"ok": False, "errors": ["invalid verify-receipt JSON"]}, 2)
+    # B2(c): Enforce bound clean census FIRST — uncertain census NEVER writes permanent has_conflict or accepted receipt!
+    bind_errs = validate_bound_verify_receipt(vr, ledger, require_clean=True, require_no_conflict=False)
+    if bind_errs:
+        emit({"ok": False, "errors": bind_errs}, 2)
 
-    req_id = vr.get("target_request_id") or ledger.get("current_request_id")
-    if not req_id or req_id not in ledger["sent_requests"]:
-        emit({"ok": False, "errors": [f"unknown target_request_id: {req_id!r}"]}, 2)
-
+    req_id = ledger["current_request_id"]
     dedup = vr.get("dedup_status")
     existing = ledger["receipts"].get(req_id) or {
         "accepted_message_id": None,
@@ -1777,6 +2037,7 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         "review_verdict": None,
         "source_trust": "correlated_only",
         "transport_auth_passed": False,
+        "early_poller_stop_eligible": False,
         "status": "none",
         "seen_message_ids": [],
         "conflicts": [],
@@ -1785,7 +2046,7 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
 
     seen = set(existing.get("seen_message_ids") or [])
     for m in vr.get("messages") or []:
-        if isinstance(m, dict) and m.get("message_id"):
+        if isinstance(m, dict) and m.get("message_id") and m.get("classification") == "admitted_target":
             seen.add(m["message_id"])
     existing["seen_message_ids"] = sorted(seen)
 
@@ -1800,6 +2061,7 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
                     c_keys.add(key)
         existing["conflicts"] = conflicts
         existing["status"] = "conflict"
+        existing["early_poller_stop_eligible"] = False
         ledger["has_conflict"] = True
         ledger["receipts"][req_id] = existing
         atomic_write_json(args.ledger, ledger)
@@ -1810,28 +2072,20 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
 
     sole = vr.get("sole_receipt")
     if dedup in {"new", "duplicate_accepted"} and isinstance(sole, dict):
-        if vr.get("census_status") != "clean":
-            emit(
-                {
-                    "ok": False,
-                    "errors": [
-                        f"cannot persist accepted receipt from non-clean census_status={vr.get('census_status')!r}; run full --search-json + --search-max census"
-                    ],
-                },
-                2,
-            )
         if existing["accepted_message_id"] is None:
             existing["accepted_message_id"] = sole["message_id"]
             existing["accepted_digest"] = sole["content_sha256"]
             existing["review_verdict"] = sole.get("review_verdict")
             existing["source_trust"] = sole.get("source_trust", "correlated_only")
             existing["transport_auth_passed"] = bool(sole.get("transport_auth_passed"))
+            existing["early_poller_stop_eligible"] = bool(vr.get("early_poller_stop_eligible"))
             existing["status"] = "awaiting_user"
         elif (
             existing["accepted_message_id"] != sole["message_id"]
             or existing["accepted_digest"] != sole["content_sha256"]
         ):
             existing["status"] = "conflict"
+            existing["early_poller_stop_eligible"] = False
             ledger["has_conflict"] = True
     ledger["receipts"][req_id] = existing
     atomic_write_json(args.ledger, ledger)
@@ -1839,30 +2093,42 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
 
 
 def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
-    """B5 strict ordering: persist terminal_closure_intent=pending + closure_notice_state BEFORE teardown."""
+    """B3 + B5 strict ordering: validate bound closure census & real terminal applicability BEFORE teardown."""
     ledger = require_ledger(args.ledger)
     errs: list[str] = []
     if ledger["task_state"] != "active":
         errs.append(f"cannot begin closure when task_state={ledger['task_state']!r}")
-    if ledger.get("terminal_closure_intent") != "not_applicable":
-        errs.append(f"terminal_closure_intent already {ledger.get('terminal_closure_intent')!r}; resume existing recovery instead")
+    if ledger.get("terminal_closure_intent") != "not_applicable" or ledger.get("cancel_requested"):
+        errs.append(
+            f"terminal_closure_intent already {ledger.get('terminal_closure_intent')!r} (purpose={ledger.get('terminal_closure_purpose')!r})"
+        )
+    if (ledger.get("poller_transition") or {}).get("state") != "idle":
+        errs.append("cannot begin closure while poller_transition is in flight")
     if ledger.get("has_conflict"):
-        errs.append("hard conflict fence active: approved closure blocked")
+        errs.append("hard conflict fence active: closure blocked")
 
     cur_req = ledger.get("current_request_id")
     rrec = (ledger.get("receipts") or {}).get(cur_req or "")
+
+    if not args.closure_census_json:
+        errs.append(f"{args.closure_kind} closure requires --closure-census-json (bound verify-receipt --closure-census)")
+    else:
+        cc = load_json_file(args.closure_census_json)
+        errs.extend(
+            validate_bound_verify_receipt(
+                cc,
+                ledger,
+                require_clean=True,
+                require_no_conflict=True,
+                expected_closure_kind=args.closure_kind,
+            )
+        )
+
     if args.closure_kind == "approved_review":
         if ledger.get("task_kind") != "review":
             errs.append("approved_review closure requires task_kind=review")
         if not (isinstance(rrec, dict) and rrec.get("accepted_message_id") and rrec.get("review_verdict") == "approved"):
             errs.append("approved_review closure requires persisted accepted approved receipt")
-        if not args.closure_census_json:
-            errs.append("approved_review closure requires --closure-census-json (verify-receipt --closure-census)")
-        else:
-            cc = load_json_file(args.closure_census_json)
-            if not (isinstance(cc, dict) and cc.get("closure_census_clean") is True):
-                errs.append("fresh pre-closure census is not clean (closure_census_clean != true)")
-
         if args.notice_state == "pending":
             if not args.closure_request_id or not RE_REQ_ID.fullmatch(args.closure_request_id) or not RE_NONCE_SUFFIX.search(args.closure_request_id):
                 errs.append("notice_state=pending requires valid --closure-request-id with 6-char hex nonce")
@@ -1871,11 +2137,30 @@ def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
     else:  # non_review_or_r5_p5
         if args.notice_state != "not_applicable":
             errs.append("non_review_or_r5_p5 requires --notice-state not_applicable")
+        is_valid_non_review = (
+            ledger.get("task_kind") == "non_review"
+            and isinstance(rrec, dict)
+            and bool(rrec.get("accepted_message_id"))
+            and rrec.get("source_trust") == "source_verified"
+        )
+        is_valid_r5_open = (
+            ledger.get("task_kind") == "review"
+            and int(ledger.get("current_round") or 0) == 5
+            and isinstance(rrec, dict)
+            and bool(rrec.get("accepted_message_id"))
+            and rrec.get("source_trust") == "source_verified"
+            and rrec.get("review_verdict") != "approved"
+        )
+        if not (is_valid_non_review or is_valid_r5_open):
+            errs.append(
+                "non_review_or_r5_p5 requires either non_review source_verified receipt or Round 5 non-approved source_verified receipt"
+            )
 
     if errs:
         emit({"ok": False, "errors": errs}, 2)
 
     ledger["terminal_closure_intent"] = "pending"
+    ledger["terminal_closure_purpose"] = args.closure_kind
     ledger["closure_notice_state"] = args.notice_state
     ledger["closure_request_id"] = args.closure_request_id if args.notice_state == "pending" else None
     if isinstance(rrec, dict):
@@ -1885,6 +2170,7 @@ def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
         {
             "ok": True,
             "terminal_closure_intent": ledger["terminal_closure_intent"],
+            "terminal_closure_purpose": ledger["terminal_closure_purpose"],
             "closure_notice_state": ledger["closure_notice_state"],
             "closure_request_id": ledger["closure_request_id"],
             "listener_cleanup_state": ledger["poller"]["listener_cleanup_state"],
@@ -1898,6 +2184,10 @@ def cmd_ledger_record_closure_notice(args: argparse.Namespace) -> None:
     errs: list[str] = []
     if ledger.get("terminal_closure_intent") != "pending":
         errs.append("record-closure-notice requires terminal_closure_intent=pending")
+    if ledger.get("terminal_closure_purpose") != "approved_review" or ledger.get("cancel_requested"):
+        errs.append(
+            f"record-closure-notice only valid for approved_review closure, got purpose={ledger.get('terminal_closure_purpose')!r}"
+        )
     if ledger.get("has_conflict"):
         errs.append("hard conflict fence active")
 
@@ -1969,8 +2259,14 @@ def cmd_ledger_finalize_closure(args: argparse.Namespace) -> None:
         errs.append(f"task_state is already {ledger['task_state']!r}")
     if ledger.get("has_conflict"):
         errs.append("hard conflict fence active")
+    if ledger.get("cancel_requested") or ledger.get("terminal_closure_purpose") not in {"approved_review", "non_review_or_r5_p5"}:
+        errs.append(
+            f"finalize-closure rejected for purpose={ledger.get('terminal_closure_purpose')!r} cancel_requested={ledger.get('cancel_requested')!r}"
+        )
     if ledger.get("terminal_closure_intent") != "pending":
         errs.append("finalize-closure requires terminal_closure_intent=pending")
+    if (ledger.get("poller_transition") or {}).get("state") != "idle":
+        errs.append("finalize-closure blocked while poller_transition is in flight")
     if ledger["poller"]["listener_cleanup_state"] not in {"deleted", "not_mounted"}:
         errs.append(
             f"finalize-closure requires durable poller teardown (deleted/not_mounted), got {ledger['poller']['listener_cleanup_state']!r}"
@@ -1993,13 +2289,14 @@ def cmd_ledger_finalize_closure(args: argparse.Namespace) -> None:
 
 
 def cmd_ledger_begin_cancel(args: argparse.Namespace) -> None:
-    """Independent cancel_task path (B5 + Dot R3 Hint 2): works with 0 receipts and even under conflict fence."""
+    """Independent cancel_task path (B4 + B5 + Dot R3 Hint 2): preserves in-flight poller_transition for mandatory reconciliation."""
     ledger = require_ledger(args.ledger)
     if ledger["task_state"] != "active":
         emit({"ok": False, "errors": [f"cannot cancel when task_state={ledger['task_state']!r}"]}, 2)
 
     ledger["cancel_requested"] = True
     ledger["terminal_closure_intent"] = "pending"
+    ledger["terminal_closure_purpose"] = "cancel_task"
     ledger["closure_notice_state"] = "not_applicable"
     ledger["closure_request_id"] = None
     atomic_write_json(args.ledger, ledger)
@@ -2008,10 +2305,12 @@ def cmd_ledger_begin_cancel(args: argparse.Namespace) -> None:
             "ok": True,
             "cancel_requested": True,
             "terminal_closure_intent": "pending",
+            "terminal_closure_purpose": "cancel_task",
             "closure_notice_state": "not_applicable",
             "has_conflict_preserved": bool(ledger.get("has_conflict")),
             "owned_poller_task_id": ledger["poller"].get("poller_task_id"),
             "listener_cleanup_state": ledger["poller"].get("listener_cleanup_state"),
+            "in_flight_poller_transition": ledger.get("poller_transition"),
         },
         0,
     )
@@ -2022,10 +2321,18 @@ def cmd_ledger_finalize_cancel(args: argparse.Namespace) -> None:
     errs: list[str] = []
     if ledger["task_state"] != "active":
         errs.append(f"task_state is already {ledger['task_state']!r}")
-    if not ledger.get("cancel_requested") or ledger.get("terminal_closure_intent") != "pending":
+    if (
+        not ledger.get("cancel_requested")
+        or ledger.get("terminal_closure_intent") != "pending"
+        or ledger.get("terminal_closure_purpose") != "cancel_task"
+    ):
         errs.append("finalize-cancel requires prior begin-cancel")
     if ledger.get("closure_notice_state") != "not_applicable":
         errs.append("cancel_task requires closure_notice_state=not_applicable")
+    if (ledger.get("poller_transition") or {}).get("state") != "idle":
+        errs.append(
+            f"finalize-cancel blocked while poller_transition={ledger['poller_transition'].get('state')!r} is unresolved; reconcile via manage_task(list) and commit-poller killed first"
+        )
     if ledger["poller"]["listener_cleanup_state"] not in {"deleted", "not_mounted"}:
         errs.append(
             f"finalize-cancel requires durable poller teardown (deleted/not_mounted), got {ledger['poller']['listener_cleanup_state']!r}"
@@ -2132,6 +2439,7 @@ def build_parser() -> argparse.ArgumentParser:
     lpt.add_argument("--purpose", required=True, choices=["initial_delay", "recurring_cron", "early_approved_stop", "followup_handoff"])
     lpt.add_argument("--target-phase", choices=["initial_delay", "recurring_cron"])
     lpt.add_argument("--target-poller-id")
+    lpt.add_argument("--verify-receipt-json")
     lpt.set_defaults(func=cmd_ledger_begin_poller_transition)
 
     lcp = lsub.add_parser("commit-poller")
@@ -2141,6 +2449,7 @@ def build_parser() -> argparse.ArgumentParser:
     lcp.add_argument("--poller-phase", choices=["initial_delay", "recurring_cron"])
     lcp.add_argument("--max-iterations", type=int)
     lcp.add_argument("--bind-conditional-approved-stop", action="store_true")
+    lcp.add_argument("--verify-receipt-json")
     lcp.set_defaults(func=cmd_ledger_commit_poller)
 
     lct = lsub.add_parser("check-tick")
