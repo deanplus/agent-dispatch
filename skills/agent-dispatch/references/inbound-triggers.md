@@ -1,6 +1,6 @@
 # Inbound Trigger Specifications (Dot `trigger-v1.6` / Gemini `trigger-v1.6`)
 
-This document specifies the shared **top 9-field full-value parser, 5-way original-request receipt matcher, and idempotent state machine** used by both peers (revised: `2026-12-24`):
+This document specifies the shared **top 9-field full-value parser, 5-way original-request receipt matcher, and idempotent state machine** used by `dot` and `gemini_app` (revised: `2026-12-25`; `grok` uses `references/agents/grok.md` and `antigravity` uses `references/agents/antigravity.md` for host-specific inbound/polling rules):
 
 - **Dot (`dot`)** runs a persistent **`trigger-v1.6`** (retaining strict v1.3 platform-level positive owner authentication) and does not use the Gemini loop (natively compatible with `closure-notice` via `kind: request` + `mode: followup` + `reply_policy: no-reply`).
 - **Gemini (`gemini_app`)** runs **`trigger-v1.6`** ("sender listens, tear down on closure" + `source_verified` / `correlated_only` source-trust tiering + separation of Result Display / Business Closure / Listener Teardown + post-approval one-way `closure-notice`). The legacy "fixed session" and global persistent listener are retired: whichever session dispatches a `reply_policy: reply-once` request deduplicates and mounts an ephemeral listener keyed by **`(peer_email, task_slug)`** and persists `listener_id`, `owner_conversation_id`, and `generation`. Original-message matching proves only "I asked"—never "this reply came from the peer":
