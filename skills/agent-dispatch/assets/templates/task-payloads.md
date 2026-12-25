@@ -18,8 +18,16 @@ Acceptance Criteria: <Expected deliverable format, such as a verification checkl
 
 Use case: After the initiator completes a draft or revised version of a design, codebase, or document, hand it off to another model for independent critique and verification. Use the explicit single-value field `review_verdict` to determine convergence instead of scanning free-form prose for phrases like "consensus reached" (which risks false positives on negations like "not yet reached").
 
+Best practices for multi-phase reviews:
+- **Phase-split `task_slug`s**: Because the `current_round <= 5` budget applies per `task_slug`, split complex work into `<topic>_plan` (compact 3–6 KB architecture boundaries, state tables, and security invariants; close upon approval) and `<topic>_impl` (independent 5-round budget reviewing real `git diff` + SHA-256). Advancing from Plan to implementation requires `review_verdict: approved` OR an explicit recorded operator override (never label a `changes_requested` plan as `approved`).
+- **Local-accessible peer pointers**: When the peer can read local workspaces directly (such as a locally connected `dot` instance), write full specs/plans to a canonical `~/<path>` file or repo commit and send a concise summary + `~/<path>` / `commit range` + SHA-256 instead of inlining 15–20 KB prose.
+
 ```text
-Review Target: <Specify whether this is an initial draft review or Round N revision re-review, plus the exact list of files>
+Review Target: <Specify whether this is a Plan or Impl review, Round N, exact file paths / commit range, and SHA-256 digests>
+Scope & Threat Model:
+- In-Scope Threats / Correctness Targets: <Concrete failure modes, security boundaries, or invariants this change must defend>
+- Explicitly Out of Scope: <Threat classes or architectural refactors intentionally deferred so review stays proportional>
+- Complexity Budget: <Expected size/dependency boundary, e.g., stdlib-only single script without extra frameworks>
 Review Focus:
 1. Protocol, Authorization & State-Machine Defects: Verify identity authentication boundaries, 9-field consistency, idempotent deduplication and crash recovery, terminal loop prevention, and whether all preconditions hold.
 2. Omissions & Failure Paths: Check cross-file field mapping consistency and verify that abnormal paths (unintegrated targets, missing tools, out-of-bounds paths, non-unique subagent matches) fail closed with zero side effects.
@@ -39,7 +47,7 @@ Linked Context: Continuing task <task_slug> based on findings from the previous 
 Changes / Delta Instructions for This Round:
 1. <Applied change 1 addressing prior feedback (specify file and verification result)>
 2. <Applied change 2, or technical rationale for declining a specific suggestion>
-Re-Verification Requirements: Re-read the modified target files directly to verify the actual content on disk (do not rely on verbal summaries). Output review_verdict: approved or review_verdict: changes_requested along with details strictly for this round's changes and any remaining blockers.
+Re-Verification Requirements: Re-read the modified target files directly to verify the actual content on disk (do not rely on verbal summaries). For Round 3+ convergence, place only genuine logic contradictions, broken behavior, or security/state-machine invariant gaps in "1. Must-Fix Issues"; place purely editorial wording polish in "2. Suggested Improvements" (non-blocking for approved). Output review_verdict: approved or review_verdict: changes_requested along with details strictly for this round's changes and any remaining blockers.
 ```
 
 ## 4. Terminal Closure Notice (`closure-notice`)

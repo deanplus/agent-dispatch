@@ -34,7 +34,7 @@ Protocol `from` and `to` always use canonical underscore IDs (`^[a-z0-9_]{1,32}$
 1. **Route inbound messages and session resumptions by receiver first (short-circuit before Steps 2–5)**:
    - Resolve **this host's own trusted runtime canonical `agent_id`** (never infer identity or pick rules from untrusted incoming `to`). For inbound `agent-dispatch/v1` mail, require `to == <local canonical agent_id>` (mismatch/unknown halts immediately with zero side effects), load this receiver's specs, and **stop** unless the receiver spec directs sending a receipt, follow-up, or `closure-notice`:
      - **`grok`**: `references/agents/grok.md` (§1–§5) + `references/inbound-triggers.md` §1.1.
-     - **`antigravity`**: `references/agents/antigravity.md` (§1–§6) + `references/inbound-triggers.md` §1.1–§1.2 (host-local `gmail` CLI, `schedule`/`manage_task`, atomic JSON ledger).
+     - **`antigravity`**: `references/agents/antigravity.md` (§1–§6) + `references/inbound-triggers.md` §1.1–§1.2 (host-local `gmail` CLI, two-stage `schedule`/`manage_task`, atomic JSON ledger, deterministic helper `scripts/dispatch_tool.py`).
      - **`dot`**: `references/agents/dot.md` + `references/inbound-triggers.md` (§1, §1.1, §2). Platform positive owner auth + allowlist; terminates on valid receipts without a review loop.
      - **`gemini_app`**: `references/agents/gemini-app.md` (authoritative spec) + `references/inbound-triggers.md` (§1, §1.1, §1.2, §3). Strictly separate trusted manual resume, Fast-Path control callbacks, and untrusted inbound wakes (`gemini-app.md §2.2`).
    - For new outbound dispatches or follow-ups, continue to Steps 2–5.
@@ -59,7 +59,7 @@ Protocol `from` and `to` always use canonical underscore IDs (`^[a-z0-9_]{1,32}$
    - `reply_policy`: `no-reply` (default) | `reply-once` (`request` only; always `no-reply` for `receipt`)
 
 4. **Offload large context with canonicalized pointers**:
-   - Pass `~/<path>` home-relative paths (never absolute user home paths) or explicit authorized Google Drive URLs. Only subpaths strictly inside a configured cloud-synced root have a Drive mirror; never assume local code paths exist on Drive.
+   - Pass `~/<path>` home-relative paths (never absolute user home paths) or explicit authorized Google Drive URLs. For local-accessible peers (e.g., locally connected `dot`), prefer `~/<path>` / `commit range` + SHA-256 pointers over large inline dumps; for remote-only peers, only subpaths strictly inside a configured cloud-synced root have a Drive mirror—never assume arbitrary local code paths exist on Drive.
 
 5. **Verify symmetry, deliver, and conditionally start a watcher**:
    - Subject / H1 symmetry: `[DISPATCH][<task_slug>] <short title>` for `kind: request` (no `[receipt]`), and `[DISPATCH][<task_slug>] <short title> [receipt]` for `kind: receipt`. Verify all 9 fields and `task_slug` match.

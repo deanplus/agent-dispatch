@@ -27,18 +27,22 @@ Decouples the **host-neutral 9-field wire envelope & idempotent gates**, **task 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `dot` | `active` | [`dot.md`](skills/agent-dispatch/references/agents/dot.md) | Receiver + single-hop receipt sender | Dotmail (`envelope-email-plain.txt`) | Root Dot intake/receipt + subagent execution; platform positive owner auth + allowlist (`trigger-v1.6`); ~4–10s observed wake |
 | `gemini_app` | `active` | [`gemini-app.md`](skills/agent-dispatch/references/agents/gemini-app.md) | Primary initiator + receipt-loop receiver | `gmail:send_message`; Stage 1 Fast-Path (~5 min, 5 cumulative polls) + Stage 2 fresh `schedules:*` fallback | `trigger-v1.7-r2` (`gemini-v1.7.2`): bypasses ~10–15 min cooldown; `correlated_only` default; volatile-context boundary; orthogonal `source_trust` vs `user_action_auth`; one-way `closure-notice` |
-| `antigravity` | `active` | [`antigravity.md`](skills/agent-dispatch/references/agents/antigravity.md) | Local initiator + polled receipt receiver (not unsolicited auto-wake target) | `gmail` CLI (`--default-style ""`); in-conversation `schedule` + `manage_task(kill)` | Local workspace + atomic JSON ledger; `antigravity <-> dot` single-hop ping + `mx.google.com` auth check verified (Dec 2026, `correlated_only` default); `AGY_UNATTENDED` draft-only |
+| `antigravity` | `active` | [`antigravity.md`](skills/agent-dispatch/references/agents/antigravity.md) | Local initiator + polled receipt receiver (not unsolicited auto-wake target) | `gmail` CLI (`--default-style ""`); two-stage `schedule` (`150–180s` -> `*/2`) + `manage_task(kill)` + `scripts/dispatch_tool.py` | Local workspace + atomic JSON ledger; legacy `*/1` single-hop ping, multi-round `followup`, `closure-notice` & `mx.google.com` auth verified (Dec 2026, `correlated_only` default); two-stage polling, pre-authorized early `approved` stop, `AGY_UNATTENDED` draft & F1–F9 live acceptance pending |
 | `grok` | `active` | [`grok.md`](skills/agent-dispatch/references/agents/grok.md) | Receiver + receipt drafter | Own-inbox email; offline `envelope-file-drop.md` | Own-inbox auto-wake verified (Dec 2026 Dot–Grok); draft card needs owner click; `correlated_only`; `request_id <= 20` chars; strip uniform outer `>` only |
 | `duet` | `planned` | [`duet.md`](skills/agent-dispatch/references/agents/duet.md) | Manual dispatch generator | Planned channel drop (`envelope-file-drop.md`) | Outputs not-yet-sent manual dispatch artifacts |
 
 ## Directory Structure
 
 - `README.md`: Protocol overview, agent matrix, staged evidence table, `F1–F9` / `G1–G11` baselines, empirical records, and roadmap
-- `skills/agent-dispatch/` (11 skill files):
+- `skills/agent-dispatch/` (12 skill files):
   - `SKILL.md`: Lightweight cross-platform router and 9-field header contract
   - `references/inbound-triggers.md`: Decision table (§1), host-neutral Gates A–D (§1.1), host-neutral initiator review contract (§1.2), Dot `trigger-v1.6` (§2), Gemini `trigger-v1.7-r2` Stage 1 & compact Stage 2 templates (§3)
   - `references/agents/`: `gemini-app.md` (SSOT for Gemini `trigger-v1.7-r2`), `dot.md`, `antigravity.md`, `grok.md`, `duet.md`, `_template.md`
   - `assets/templates/`: `envelope-email-plain.txt`, `envelope-file-drop.md`, `task-payloads.md`
+  - `scripts/dispatch_tool.py`: Zero-dependency Python 3 stdlib deterministic local helper (`lint-envelope`, `verify-sent`, `verify-receipt` 1-to-1 search census, atomic `ledger`; zero network/send/closure actions)
+- Repo-only verification tooling (outside the installed skill package):
+  - `tests/test_dispatch_tool.py`: Synthetic unit tests covering CLI-scoped F1–F5, F7, F8, RFC 5322/8601 auth, MIME ancestor boundaries, census/conflict/early-stop rules, and crash/closure/cancel recovery (host-runtime F6/F9 remain out of CLI test scope)
+  - `scripts/check_docs.py`: Cross-file consistency assertions and byte-exact SHA-256 checks for frozen specs/templates
 
 ## Staged Deployment & Independent Evidence Matrix
 
@@ -46,13 +50,13 @@ Decouples the **host-neutral 9-field wire envelope & idempotent gates**, **task 
 
 | Stage | Target | Expected | Directly Observed Status | Verification Requirement |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Local Repo** | `<repo-root>` (`agent-dispatch`) | `v1.7` (`trigger-v1.7-r2`) | **Refactored local package updated & statically checked** (12 repo / 11 skill files; static review only, not live acceptance) | Cross-file consistency checks & cross-model review |
+| **1. Local Repo** | `<repo-root>` (`agent-dispatch`) | `v1.7` (`trigger-v1.7-r2`) + Antigravity polling/CLI tooling | **Local package updated & statically checked** (16 tracked repo files / 12 skill files + `tests/` & `scripts/check_docs.py`; static & unit tests only, not full live acceptance) | `unittest`, `scripts/check_docs.py` frozen SHA-256 checks & cross-model review |
 | **2. Remote Skill Store** | Gemini skill store `agent-dispatch` | `trigger-v1.7-r2` | **Lags behind refactor**: pre-refactor `v1.7` snapshot was synced prior to `trigger-v1.7-r2`; **re-sync & verify SHA-256 via `get_skill_resources` before mounting `trigger-v1.7-r2` listeners** | Verify `spec_revision` and SHA-256 digests on read-back |
 | **3a. Legacy Global Listener** | Legacy fixed-session listener | Retired | **Deleted & verified empty via `schedules:list(include_all=true)`** | Full schedule list read-back |
 | **3b. Fast-Path & Fallback** | Initiating session `(peer_email, task_slug)` | `trigger-v1.7-r2` | **Pre-refactor `v1.7` live observations**: 3-poll smoke test, multi-round Fast-Path captures, one Stage 1 timeout -> Stage 2 mount -> Stage 3 teardown clean. **Post-refactor `trigger-v1.7-r2` live `G1–G11` pending** | Re-sync remote store first, then test `G1–G11` live with `schedules:list` read-back |
 | **3c. Auto-Revise & Closure** | Gemini live loop | `trigger-v1.7-r2` | Earlier 4-round `v1.5` reached `approved` & retired listener; `closure-notice` & `G1–G11` **pending full live acceptance** | Verify each `G1–G11` case individually |
 | **4. Dot Live Trigger** | ChatGPT Dot email trigger | `trigger-v1.6` | **Deployed & read back (Dec 2026)**: inherits 8 `v1.3` live spot checks + `closure-notice` check; F2 spoofed-ID & F6 live interruption simulated only | See Dot record below |
-| **5. Antigravity Adapter** | Local Antigravity host | `v1.6` | **Single-hop `antigravity <-> dot` ping passed (Dec 2026)**; `followup`, `AGY_UNATTENDED` draft & full F1–F9 **pending** | See Antigravity record below |
+| **5. Antigravity Adapter** | Local Antigravity host | `v1.7` + two-stage polling & `dispatch_tool.py` | **Legacy `*/1` single-hop ping, multi-round `followup`, & `closure-notice` passed (Dec 2026)**; new two-stage `150–180s -> */2` polling, conditional early `approved` stop, `AGY_UNATTENDED` draft & full F1–F9 **pending** | See Antigravity record below |
 
 ### Example Dispatches
 
@@ -104,7 +108,7 @@ Verify independently on live runs after syncing `trigger-v1.7-r2` to the remote 
 
 - **Dot (`trigger-v1.6`, Dec 2026)**: 9 live Gmail -> Dotmail tests (1 baseline + 8 spot checks: F1 mid-subject, F2 `to: gemini_app`, F3 missing `mode`, F4 duplicate, F5 conflict, F7 unique followup reuse, F8 unmatched receipt, F9 unmounted `/tmp/example_missing_file.md (illustrative path)`) all behaved as expected (1 subagent created, 1 reused, 0 file writes, 0 replies). Isolated simulation (excluded from live counts): 51/51 passed including F2 unverified identity and 8 F6 receipt-interruption variants.
 - **Dot <-> Grok (`v1.6`, Dec 2026)**: Dot sent plain-text `reply-once` request to Grok's inbox; Grok auto-woke and surfaced receipt draft card; after owner Send, Dot auto-woke (~4s) and validated all 9 headers, short IDs (`<= 20` chars), 5 matches, and `DOT_GROK_PONG` (`correlated_only`; full F1–F9 pending).
-- **Antigravity <-> Dot (`v1.6`, Dec 2026)**: Antigravity sent pure `text/plain` (`--default-style ""`, verified `SENT` + single-part `text/plain`), Dot returned 1 receipt in ~74s, Antigravity's `schedule` poller caught it on iteration 2 (~8s after send), verified topmost `mx.google.com` `Authentication-Results` (`dkim/spf/dmarc=pass`), single `From`, `base64url` `text/plain`, 9 fields, and 5-way match (`correlated_only` default), and verified zero tasks after `manage_task(kill)` (`followup`, `AGY_UNATTENDED` draft, and F1–F9 pending).
+- **Antigravity <-> Dot (Dec 2026, legacy `*/1` polling)**: Single-hop ping/receipt (`--default-style ""`, verified `SENT` + single-part `text/plain`, topmost `mx.google.com` `dkim/spf/dmarc=pass`, single `From`, `base64url` `text/plain`, 9 fields, 5-way match, `correlated_only` default, zero tasks after `manage_task(kill)`) plus two independent multi-round cross-reviews (5+2 rounds and 6 rounds) verifying `mode: followup` and two one-way `no-reply` `closure-notice` deliveries. Live acceptance for new two-stage `150–180s -> */2` polling, pre-authorized conditional early `approved` poller stop, `AGY_UNATTENDED` draft fallback, and full F1–F9 negative acceptance (including host-runtime F6/F9) remains **pending**.
 
 ## Roadmap
 
@@ -113,5 +117,6 @@ Verify independently on live runs after syncing `trigger-v1.7-r2` to the remote 
 - [x] Upgrade Gemini (`v1.5` -> `v1.6`): `source_verified`/`correlated_only`, Display/Closure/Teardown separation, baseline protection, `closure-notice`, and legacy global listener retirement
 - [x] Onboard `antigravity` local host adapter (`schedule` polling + `manage_task(kill)`) and verify live single-hop `antigravity <-> dot` round-trip
 - [x] Refactor Gemini local `v1.7` specification to `trigger-v1.7-r2` (`gemini-v1.7.2`): SSOT slimming, Stage 1 Fast-Path template, compact digest-bound Stage 2 fallback template, host-neutral §1.1/§1.2 split, honest volatile-context persistence model, and state-machine defect fixes (pre-refactor `v1.7` smoke tests recorded separately; remote re-sync and full live `G1–G11` acceptance tracked below)
-- [ ] Re-sync `trigger-v1.7-r2` skill package to remote Gemini skill store (with SHA-256 read-back) and complete full independent live acceptance for Gemini `G1–G11`, F2 spoofed-identity, F6 live interruption, and `antigravity` `followup` / `AGY_UNATTENDED` draft / F1–F9
+- [x] Add Antigravity two-stage polling (`150–180s` -> `*/2`) with transition recovery, trusted-session pre-authorized conditional early `approved` poller stop decoupled from formal closure, phase-split review templates (`Scope & Threat Model`, R3+ convergence), deterministic local helper `skills/agent-dispatch/scripts/dispatch_tool.py`, synthetic `tests/test_dispatch_tool.py`, and byte-exact frozen-baseline `scripts/check_docs.py`
+- [ ] Re-sync skill package to remote Gemini skill store (with SHA-256 read-back) and complete full independent live acceptance for Gemini `G1–G11`, F2 spoofed-identity, F6 live interruption, and `antigravity` two-stage polling / early `approved` stop / `AGY_UNATTENDED` draft / F1–F9
 - [ ] Complete full F1–F9 live acceptance for **Grok Bot** and integrate **Claude Duet** asynchronous channels and bidirectional local CLI adapters
