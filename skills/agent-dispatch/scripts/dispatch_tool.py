@@ -897,7 +897,7 @@ def check_conditional_poller_auth(ledger: dict[str, Any], target_request_id: str
 
 
 def is_complete_gmail_get(mobj: Any) -> bool:
-    """Verify structural completeness of a gmail readonly get --json response (reject search stubs)."""
+    """Verify structural completeness of a gmail readonly get --json response (reject search/metadata stubs)."""
     if not isinstance(mobj, dict):
         return False
     if not isinstance(mobj.get("labelIds"), list):
@@ -910,7 +910,33 @@ def is_complete_gmail_get(mobj: Any) -> bool:
         return False
     has_body = isinstance(payload.get("body"), dict)
     has_parts = isinstance(payload.get("parts"), list) and len(payload.get("parts")) > 0
-    return has_body or has_parts
+    if not (has_body or has_parts):
+        return False
+
+    # Detect metadata-only / body-omitted GET responses where a non-excluded text/plain leaf lacks inline data
+    def has_omitted_plain_body(part: dict[str, Any], inside_excluded: bool) -> bool:
+        mt = str(part.get("mimeType") or "").strip().lower()
+        fn = str(part.get("filename") or "").strip()
+        p_hdrs = part.get("headers") or []
+        is_att_disp = any(
+            isinstance(h, dict)
+            and str(h.get("name", "")).lower() == "content-disposition"
+            and str(h.get("value", "")).split(";", 1)[0].strip().lower() == "attachment"
+            for h in p_hdrs
+        )
+        excluded = inside_excluded or bool(fn) or is_att_disp or (mt == "message/rfc822")
+        children = part.get("parts")
+        if isinstance(children, list) and len(children) > 0:
+            return any(isinstance(ch, dict) and has_omitted_plain_body(ch, excluded) for ch in children)
+        if not excluded and mt == "text/plain":
+            body = part.get("body")
+            if not isinstance(body, dict):
+                return True
+            if not body.get("attachmentId") and not isinstance(body.get("data"), str):
+                return True
+        return False
+
+    return not has_omitted_plain_body(payload, False)
 
 
 def validate_bound_verify_receipt(
@@ -963,14 +989,16 @@ def validate_bound_verify_receipt(
                 f"verify-receipt census not clean: status={vr.get('census_status')!r} reasons={vr.get('census_reasons')!r}"
             )
 
+    rrec = (ledger.get("receipts") or {}).get(cur_req)
+    sole = vr.get("sole_receipt")
+
     if require_no_conflict:
+        if ledger.get("has_conflict") or (isinstance(rrec, dict) and rrec.get("status") == "conflict"):
+            errs.append("ledger hard conflict fence active (cannot replay pre-conflict proof)")
         if vr.get("dedup_status") == "conflict":
             errs.append("verify-receipt reported competing-receipt conflict")
         if vr.get("ok") is not True:
             errs.append(f"verify-receipt ok != true: errors={vr.get('errors')!r}")
-
-    rrec = (ledger.get("receipts") or {}).get(cur_req)
-    sole = vr.get("sole_receipt")
 
     if require_early_stop:
         if vr.get("early_poller_stop_eligible") is not True:
@@ -1418,6 +1446,7 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
                 closure_census_reasons.append("fresh_receipt_does_not_match_accepted_id_or_digest")
             else:
                 tk = ledger.get("task_kind")
+                rm = ledger.get("review_mode")
                 cur_r = int(ledger.get("current_round") or 0)
                 if tk == "review" and ledger_receipt.get("review_verdict") == "approved" and sole_receipt.get("review_verdict") == "approved":
                     closure_census_kind = "approved_review"
@@ -1425,10 +1454,12 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
                     closure_census_kind = "non_review_or_r5_p5"
                 elif (
                     tk == "review"
+                    and rm == "auto-revise"
                     and cur_r == 5
                     and ledger_receipt.get("source_trust") == "source_verified"
                     and sole_receipt.get("source_trust") == "source_verified"
-                    and ledger_receipt.get("review_verdict") != "approved"
+                    and ledger_receipt.get("review_verdict") == "changes_requested"
+                    and sole_receipt.get("review_verdict") == "changes_requested"
                 ):
                     closure_census_kind = "non_review_or_r5_p5"
                 else:
@@ -1757,6 +1788,8 @@ def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
     if state == "pending_mount":
         if purpose not in {"initial_delay", "recurring_cron"}:
             errs.append(f"pending_mount requires purpose in {{initial_delay, recurring_cron}}, got {purpose!r}")
+        if target_phase and target_phase != purpose:
+            errs.append(f"pending_mount --target-phase {target_phase!r} must match --purpose {purpose!r}")
         if not target_phase:
             target_phase = purpose
         if cur_req and cur_req in ledger["sent_requests"]:
@@ -1940,7 +1973,17 @@ def cmd_ledger_commit_poller(args: argparse.Namespace) -> None:
         poller["listener_cleanup_state"] = "deleted"
         poller["poller_stop_reason"] = stop_reason
 
+    elif action == "mount_not_found":
+        # B4(a): Safe recovery when host manage_task(list) positively confirmed 0 matching timers created for pending_mount
+        if pt.get("state") != "pending_mount":
+            emit({"ok": False, "errors": [f"mount_not_found requires pending_mount, got {pt.get('state')!r}"]}, 2)
+        if ledger.get("cancel_requested") or ledger.get("terminal_closure_intent") != "not_applicable":
+            emit({"ok": False, "errors": ["use commit-poller killed to reconcile pending_mount under cancel/closure"]}, 2)
+        # Clear unmaterialized pending_mount intent while leaving existing poller state & generation unchanged
+
     elif action == "stage_a_skipped_approved":
+        if ledger.get("has_conflict"):
+            errs.append("hard conflict fence active; stage_a_skipped_approved forbidden")
         if ledger.get("cancel_requested") or ledger.get("terminal_closure_intent") != "not_applicable":
             errs.append("cannot execute stage_a_skipped_approved while cancel or closure intent is active")
         if pt.get("state") != "idle":
@@ -2145,15 +2188,16 @@ def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
         )
         is_valid_r5_open = (
             ledger.get("task_kind") == "review"
+            and ledger.get("review_mode") == "auto-revise"
             and int(ledger.get("current_round") or 0) == 5
             and isinstance(rrec, dict)
             and bool(rrec.get("accepted_message_id"))
             and rrec.get("source_trust") == "source_verified"
-            and rrec.get("review_verdict") != "approved"
+            and rrec.get("review_verdict") == "changes_requested"
         )
         if not (is_valid_non_review or is_valid_r5_open):
             errs.append(
-                "non_review_or_r5_p5 requires either non_review source_verified receipt or Round 5 non-approved source_verified receipt"
+                "non_review_or_r5_p5 requires either non_review source_verified receipt or Round 5 auto-revise changes_requested source_verified receipt (P3 read-only and missing verdict never enter auto P5)"
             )
 
     if errs:
@@ -2444,7 +2488,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     lcp = lsub.add_parser("commit-poller")
     lcp.add_argument("--ledger", required=True)
-    lcp.add_argument("--action", required=True, choices=["mounted", "killed", "stage_a_skipped_approved", "failed"])
+    lcp.add_argument("--action", required=True, choices=["mounted", "killed", "mount_not_found", "stage_a_skipped_approved", "failed"])
     lcp.add_argument("--poller-task-id")
     lcp.add_argument("--poller-phase", choices=["initial_delay", "recurring_cron"])
     lcp.add_argument("--max-iterations", type=int)

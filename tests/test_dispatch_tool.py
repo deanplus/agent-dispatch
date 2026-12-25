@@ -1860,6 +1860,273 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(rc, 0, fin_nr)
         self.assertEqual(fin_nr["task_state"], "closed")
 
+    # ------------------------------------------------------------------
+    # 9. Cross-Command Regression Tests (Dot Impl R2 B1, B4, B3 + Body-Omitted GET)
+    # ------------------------------------------------------------------
+
+    def test_cross_command_regressions_r2_b1_b4_b3(self) -> None:
+        r_subj = f"[DISPATCH][{TASK_SLUG}] Round 1 review [receipt]"
+        m_app = self.write_json("r2_app.json", make_receipt_gmail_json("rcpt_app", r_subj, make_receipt_body()))
+        m_cr = self.write_json(
+            "r2_cr.json",
+            make_receipt_gmail_json(
+                "rcpt_cr2",
+                r_subj,
+                make_receipt_body(request_id="demo_r1_a1b2c3_receipt_2", verdict_line="review_verdict: changes_requested"),
+            ),
+        )
+        s_one = self.write_json("r2_s1.json", [{"id": "rcpt_app", "threadId": "rcpt_app"}])
+        s_two = self.write_json(
+            "r2_s2.json", [{"id": "rcpt_app", "threadId": "rcpt_app"}, {"id": "rcpt_cr2", "threadId": "rcpt_cr2"}]
+        )
+
+        # [R2-B1] Replaying pre-conflict early-stop proof AFTER ledger records has_conflict=true MUST FAIL!
+        l_replay, _, _ = self.init_and_send_r1(ledger_name="l_r2_b1.json", task_kind="review", enable_cond_stop=True)
+        rc, vr_ok = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_replay,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_one,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_app,
+        )
+        self.assertEqual(rc, 0, vr_ok)
+        self.assertTrue(vr_ok["early_poller_stop_eligible"])
+        vr_ok_p = self.write_json("r2_vr_ok.json", vr_ok)
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", l_replay, "--verify-receipt-json", vr_ok_p)
+        self.assertEqual(rc, 0)
+        # Competing receipt arrives -> clean census records has_conflict=true
+        rc, vr_conf = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_replay,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_two,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_app,
+            "--gmail-json",
+            m_cr,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(vr_conf["dedup_status"], "conflict")
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_replay, "--verify-receipt-json", self.write_json("r2_vr_conf.json", vr_conf)
+        )
+        self.assertEqual(rc, 0)
+        # Replaying vr_ok_p into stage_a_skipped_approved MUST FAIL!
+        rc, out = self.run_cli(
+            "ledger", "commit-poller", "--ledger", l_replay, "--action", "stage_a_skipped_approved", "--verify-receipt-json", vr_ok_p
+        )
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("conflict" in e for e in out["errors"]))
+
+        # [R2-B4b] recurring_cron purpose paired with --target-phase initial_delay MUST FAIL!
+        l_b4, _, _ = self.init_and_send_r1(ledger_name="l_r2_b4.json", task_kind="review", enable_cond_stop=True)
+        rc, out = self.run_cli(
+            "ledger",
+            "begin-poller-transition",
+            "--ledger",
+            l_b4,
+            "--state",
+            "pending_mount",
+            "--purpose",
+            "recurring_cron",
+            "--target-phase",
+            "initial_delay",
+        )
+        self.assertEqual(rc, 2)
+
+        # [R2-B4a] Stage B pending_mount interrupted with 0 timers -> Poll #1 gets approved -> mount_not_found -> stage_a_skipped_approved succeeds!
+        rc, _ = self.run_cli(
+            "ledger", "begin-poller-transition", "--ledger", l_b4, "--state", "pending_mount", "--purpose", "recurring_cron"
+        )
+        self.assertEqual(rc, 0)
+        rc, vr_b4 = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_b4,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_one,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_app,
+        )
+        self.assertEqual(rc, 0, vr_b4)
+        self.assertTrue(vr_b4["early_poller_stop_eligible"])
+        vr_b4_p = self.write_json("r2_vr_b4.json", vr_b4)
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", l_b4, "--verify-receipt-json", vr_b4_p)
+        self.assertEqual(rc, 0)
+        # Blocked while pending_mount is unresolved
+        rc, _ = self.run_cli(
+            "ledger", "commit-poller", "--ledger", l_b4, "--action", "stage_a_skipped_approved", "--verify-receipt-json", vr_b4_p
+        )
+        self.assertEqual(rc, 2)
+        # Host confirms 0 Stage B timers created -> mount_not_found clears unmaterialized intent safely -> stage_a_skipped_approved succeeds!
+        rc, _ = self.run_cli("ledger", "commit-poller", "--ledger", l_b4, "--action", "mount_not_found")
+        self.assertEqual(rc, 0)
+        rc, sk = self.run_cli(
+            "ledger", "commit-poller", "--ledger", l_b4, "--action", "stage_a_skipped_approved", "--verify-receipt-json", vr_b4_p
+        )
+        self.assertEqual(rc, 0, sk)
+        self.assertEqual(sk["poller"]["poller_stop_reason"], "approved_awaiting_user")
+
+        # [R2-B3] P3 read-only Round 5 review (and missing-verdict Round 5 auto-revise) MUST NEVER qualify for non_review_or_r5_p5!
+        l_r5_ro, _, _ = self.init_and_send_r1(ledger_name="l_r5_ro.json", task_kind="review", opt_in=True, enable_cond_stop=False)
+        raw_ro = json.loads(Path(l_r5_ro).read_text(encoding="utf-8"))
+        raw_ro["current_round"] = 5
+        Path(l_r5_ro).write_text(json.dumps(raw_ro), encoding="utf-8")
+        m_noverdict = self.write_json(
+            "r2_noverdict.json",
+            make_receipt_gmail_json("rcpt_nv", r_subj, make_receipt_body(verdict_line="", prose="Comments without verdict.")),
+        )
+        s_nv = self.write_json("r2_snv.json", [{"id": "rcpt_nv", "threadId": "rcpt_nv"}])
+        rc, vr_nv = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_r5_ro,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_nv,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_noverdict,
+        )
+        self.assertEqual(rc, 0, vr_nv)
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_r5_ro, "--verify-receipt-json", self.write_json("r2_vr_nv.json", vr_nv)
+        )
+        self.assertEqual(rc, 0)
+        rc, cc_nv = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_r5_ro,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_nv,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_noverdict,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 2)
+        self.assertFalse(cc_nv["closure_census_clean"])
+        # Even with valid changes_requested, read-only Round 5 MUST NOT enter auto P5!
+        l_r5_ro2, _, _ = self.init_and_send_r1(ledger_name="l_r5_ro2.json", task_kind="review", opt_in=True, enable_cond_stop=False)
+        raw_ro2 = json.loads(Path(l_r5_ro2).read_text(encoding="utf-8"))
+        raw_ro2["current_round"] = 5
+        Path(l_r5_ro2).write_text(json.dumps(raw_ro2), encoding="utf-8")
+        s_cr2 = self.write_json("r2_scr2.json", [{"id": "rcpt_cr2", "threadId": "rcpt_cr2"}])
+        rc, vr_cr2 = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_r5_ro2,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_cr2,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_cr,
+        )
+        self.assertEqual(rc, 0, vr_cr2)
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", l_r5_ro2, "--verify-receipt-json", self.write_json("r2_vr_cr2.json", vr_cr2)
+        )
+        self.assertEqual(rc, 0)
+        rc, cc_ro2 = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_r5_ro2,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_cr2,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_cr,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 2)
+        self.assertFalse(cc_ro2["closure_census_clean"])
+        # Auto-revise Round 5 with valid changes_requested + source_verified DOES qualify for non_review_or_r5_p5!
+        raw_ar5 = json.loads(Path(l_r5_ro2).read_text(encoding="utf-8"))
+        raw_ar5["review_mode"] = "auto-revise"
+        Path(l_r5_ro2).write_text(json.dumps(raw_ar5), encoding="utf-8")
+        rc, cc_ar5 = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_r5_ro2,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_cr2,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_cr,
+            "--closure-census",
+        )
+        self.assertEqual(rc, 0, cc_ar5)
+        self.assertEqual(cc_ar5["closure_census_kind"], "non_review_or_r5_p5")
+        rc, _ = self.run_cli(
+            "ledger",
+            "begin-closure",
+            "--ledger",
+            l_r5_ro2,
+            "--closure-kind",
+            "non_review_or_r5_p5",
+            "--notice-state",
+            "not_applicable",
+            "--closure-census-json",
+            self.write_json("r2_cc_ar5.json", cc_ar5),
+        )
+        self.assertEqual(rc, 0)
+
+        # [R2-Suggestion] Metadata-only GET where text/plain leaf body lacks data MUST fail census as uncertain!
+        l_meta, _, _ = self.init_and_send_r1(ledger_name="l_r2_meta.json")
+        m_body_omitted = make_receipt_gmail_json("rcpt_meta", r_subj, make_receipt_body())
+        m_body_omitted["payload"]["parts"][0]["body"] = {"size": 250}  # no data, no attachmentId
+        m_meta_p = self.write_json("r2_meta.json", m_body_omitted)
+        s_meta = self.write_json(
+            "r2_smeta.json", [{"id": "rcpt_app", "threadId": "rcpt_app"}, {"id": "rcpt_meta", "threadId": "rcpt_meta"}]
+        )
+        rc, vr_meta = self.run_cli(
+            "verify-receipt",
+            "--ledger",
+            l_meta,
+            "--peer-email",
+            PEER_EMAIL,
+            "--search-json",
+            s_meta,
+            "--search-max",
+            "50",
+            "--gmail-json",
+            m_app,
+            "--gmail-json",
+            m_meta_p,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(vr_meta["census_status"], "uncertain")
+        self.assertTrue(any("incomplete_gmail_get_payload:rcpt_meta" in r for r in vr_meta["census_reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()
