@@ -1,11 +1,24 @@
 #!/usr/bin/env node
 // Host-local synchronous CLI transport for agent-dispatch (agy_cli / codex_cli).
 // Handles command building, permission-profile binding, process execution,
-// JSONL stream parsing, session UUID resume, and bounded diagnostics ONLY.
-// Contains zero workflow-specific review policy, round caps, or Git logic.
+// JSONL stream parsing, strict native UUID resume, 0600 private output files,
+// and bounded diagnostics ONLY. Contains zero review policy or Git logic.
 
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -47,6 +60,7 @@ export type RunCommandResult =
       ok: true;
       session: string;
       reportedModel: string | null;
+      cliVersion: string | null;
       reportPath: string;
       reportDir: string;
       responseBytes: number;
@@ -55,16 +69,20 @@ export type RunCommandResult =
       ok: false;
       error: string;
       session: string | null;
+      cliVersion: string | null;
       reportDir: string;
       diagnostic: CliDiagnostic;
       retry: false;
     };
 
 export const DEFAULT_REPORT_PLACEHOLDER = '<private-report>';
+export const RE_NATIVE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-// Empirically verified on agy 1.6.4 (fresh, resumed read-only, and read-only resume
-// of a previously unrestricted session): write_file, edit_file, and run_command are
-// actively denied by the permission engine while read_file remains available.
+// Only agy versions with empirically verified write-denial (write_file, edit_file,
+// run_command actively denied across fresh, resumed read-only, and read-only resume
+// of a previously unrestricted session) are permitted in read-only mode.
+export const VERIFIED_AGY_READ_ONLY_VERSIONS = new Set(['1.6.4']);
+
 export const AGY_READ_ONLY_SETTINGS = JSON.stringify({
   enableTerminalSandbox: true,
   allowNonWorkspaceAccess: false,
@@ -95,6 +113,86 @@ function checkOptionalToken(value: string | undefined, name: string): string | u
   return value.trim();
 }
 
+function checkOptionalUuid(value: string | undefined): string | undefined {
+  const token = checkOptionalToken(value, 'resume');
+  if (token === undefined) return undefined;
+  check(RE_NATIVE_UUID.test(token), 'resume 需填写精确原生会话 UUID');
+  return token;
+}
+
+function verifyAgyReadOnlyVersion(): string {
+  let version = '';
+  try {
+    version = execFileSync('agy', ['--version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    throw new Error('无法探测本机 agy 版本，read-only 档位 fail-closed 拒绝启动');
+  }
+  check(
+    VERIFIED_AGY_READ_ONLY_VERSIONS.has(version),
+    `本机 agy 版本 ${version || '<unknown>'} 尚未通过 read-only 对抗写入拦截实测（已验证版本：${[...VERIFIED_AGY_READ_ONLY_VERSIONS].join(', ')}），fail-closed 拒绝启动`
+  );
+  return version;
+}
+
+function writePrivateReport(reportPath: string, content: string): void {
+  const fd = openSync(reportPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    const buf = Buffer.from(content, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function tightenPrivateRegularFile(reportPath: string): { present: boolean; safe: boolean } {
+  const st = lstatSync(reportPath, { throwIfNoEntry: false });
+  if (!st) return { present: false, safe: true };
+  if (!st.isFile() || st.nlink !== 1) return { present: true, safe: false };
+  const fd = openSync(reportPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || fst.nlink !== 1) {
+      return { present: true, safe: false };
+    }
+    fchmodSync(fd, 0o600);
+    return { present: true, safe: true };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readAndSecureReport(reportPath: string): { status: 'missing' | 'unsafe' | 'ok'; content?: string } {
+  const st = lstatSync(reportPath, { throwIfNoEntry: false });
+  if (!st) return { status: 'missing' };
+  if (!st.isFile() || st.nlink !== 1) return { status: 'unsafe' };
+  let fd: number;
+  try {
+    fd = openSync(reportPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' ? { status: 'missing' } : { status: 'unsafe' };
+  }
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || fst.nlink !== 1) {
+      return { status: 'unsafe' };
+    }
+    fchmodSync(fd, 0o600);
+    const content = readFileSync(fd, 'utf8');
+    return { status: 'ok', content };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function buildCliCommand(options: BuildCommandOptions): string[] {
   const { agent, prompt, nonGit = false } = options;
   check(agent === 'agy_cli' || agent === 'codex_cli', `不支持的本地 CLI 目标：${String(agent)}`);
@@ -108,7 +206,7 @@ export function buildCliCommand(options: BuildCommandOptions): string[] {
 
   const model = checkOptionalToken(options.model, 'model');
   const effort = checkOptionalToken(options.effort, 'effort');
-  const resume = checkOptionalToken(options.resume, 'resume');
+  const resume = checkOptionalUuid(options.resume);
   const placeholder = checkOptionalToken(options.reportPlaceholder, 'reportPlaceholder') ?? DEFAULT_REPORT_PLACEHOLDER;
 
   if (agent === 'agy_cli') {
@@ -179,6 +277,7 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
   const cwdStat = statSync(options.cwd, { throwIfNoEntry: false });
   check(cwdStat?.isDirectory(), `cwd 不存在或不是目录：${options.cwd}`);
 
+  const profile: PermissionProfile = options.permissionProfile ?? 'read-only';
   // Always rebuild authoritative argv from structured options + permissionProfile so
   // precomputed commands can never bypass permission-profile enforcement.
   const authoritative = buildCliCommand(options);
@@ -189,6 +288,11 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
       expected.length === authoritative.length &&
       expected.every((value, index) => value === authoritative[index]);
     check(same, '预计算命令与当前权限档位/参数重建结果不一致，拒绝执行');
+  }
+
+  let cliVersion: string | null = null;
+  if (options.agent === 'agy_cli' && profile === 'read-only') {
+    cliVersion = verifyAgyReadOnlyVersion();
   }
 
   const placeholder =
@@ -225,7 +329,7 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
   let terminal: 'missing' | 'success' | 'failure' = 'missing';
   const problems = new Set<string>();
   let completed = false;
-  const resume = checkOptionalToken(options.resume, 'resume');
+  const resume = checkOptionalUuid(options.resume);
 
   for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
     if (!line.trim()) continue;
@@ -236,7 +340,12 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
       if (completed) problems.add('终态后仍有事件');
       if (tag === (gemini ? 'init' : 'thread.started')) {
         const next = gemini ? event.conversation_id : event.thread_id;
-        if (session || typeof next !== 'string' || !next.trim() || (resume && next !== resume)) {
+        if (
+          session ||
+          typeof next !== 'string' ||
+          !RE_NATIVE_UUID.test(next) ||
+          (resume && next.toLowerCase() !== resume.toLowerCase())
+        ) {
           problems.add('会话 ID 异常或不匹配');
         } else {
           session = next;
@@ -247,7 +356,11 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
       if (gemini && tag === 'result') {
         const result = event.result;
         const ok = result?.status === 'SUCCESS';
-        if (!ok || (result.conversation_id && result.conversation_id !== session)) {
+        const resultConvId = result?.conversation_id;
+        const convMismatch =
+          resultConvId !== undefined &&
+          (typeof resultConvId !== 'string' || !session || resultConvId.toLowerCase() !== session.toLowerCase());
+        if (!ok || convMismatch) {
           problems.add('结果状态或会话不符');
         }
         if (!completed) {
@@ -275,9 +388,24 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
   if (!session) problems.add('缺少会话启动事件');
   if (!completed) problems.add('缺少完成事件');
 
-  const cleanExit = code === 0 && problems.size === 0;
-  if (!gemini && cleanExit) {
-    response = existsSync(reportPath) ? readFileSync(reportPath, 'utf8') : undefined;
+  let cleanExit = code === 0 && problems.size === 0;
+  if (!gemini) {
+    if (cleanExit) {
+      const readRes = readAndSecureReport(reportPath);
+      if (readRes.status === 'unsafe') {
+        problems.add('输出报告不是受限普通文件');
+        cleanExit = false;
+      } else if (readRes.status === 'ok') {
+        response = readRes.content;
+      }
+    } else {
+      try {
+        const tightened = tightenPrivateRegularFile(reportPath);
+        if (!tightened.safe) problems.add('输出报告不是受限普通文件');
+      } catch {
+        // Best-effort permission tightening on retained failure artifacts; never expose contents.
+      }
+    }
   }
 
   if (!cleanExit || typeof response !== 'string' || !response.trim()) {
@@ -297,6 +425,7 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
       ok: false,
       error,
       session: session ?? null,
+      cliVersion,
       reportDir,
       diagnostic: {
         exitCode: code,
@@ -310,11 +439,12 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
     };
   }
 
-  if (gemini) writeFileSync(reportPath, response, { flag: 'wx', mode: 0o600 });
+  if (gemini) writePrivateReport(reportPath, response);
   return {
     ok: true,
     session: session!,
     reportedModel,
+    cliVersion,
     reportPath,
     reportDir,
     responseBytes: Buffer.byteLength(response),
@@ -331,13 +461,27 @@ function readPromptFile(file: string): string {
   return content;
 }
 
+function checkUniqueTokens(tokens: { kind: string; name?: string; value?: string }[]) {
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== 'option' || !token.name) continue;
+    check(!seen.has(token.name), `重复参数 --${token.name}`);
+    seen.add(token.name);
+    check(token.value === undefined || token.value.trim().length > 0, `参数不能为空 --${token.name}`);
+  }
+}
+
 async function runStandaloneCli(argv: string[]) {
   const [action, ...rest] = argv;
-  check(action === 'send', '用法：local_cli_transport.mts send --to <agy_cli|codex_cli> --cwd <dir> --prompt-file <path> [--permission read-only|unrestricted] [--model <m>] [--effort <e>] [--resume <id>] [--non-git]');
+  check(
+    action === 'send',
+    '用法：local_cli_transport.mts send --to <agy_cli|codex_cli> --cwd <dir> --prompt-file <path> [--permission read-only|unrestricted] [--model <m>] [--effort <e>] [--resume <uuid>] [--non-git]'
+  );
   const str = { type: 'string' } as const;
   const flag = { type: 'boolean' } as const;
-  const { values: v } = parseArgs({
+  const { values: v, tokens } = parseArgs({
     args: rest,
+    tokens: true,
     allowPositionals: false,
     options: {
       to: str,
@@ -350,6 +494,7 @@ async function runStandaloneCli(argv: string[]) {
       'non-git': flag,
     },
   });
+  checkUniqueTokens(tokens);
   check(v.to === 'agy_cli' || v.to === 'codex_cli', '需填写 --to agy_cli 或 codex_cli');
   check(v.cwd && v.cwd.trim(), '缺少 --cwd');
   check(v['prompt-file'] && v['prompt-file'].trim(), '缺少 --prompt-file');
@@ -372,7 +517,15 @@ async function runStandaloneCli(argv: string[]) {
   });
 
   if (!result.ok) {
-    process.stdout.write(JSON.stringify({ status: 'failed', error: result.error, diagnostic: result.diagnostic, retry: false }) + '\n');
+    process.stdout.write(
+      JSON.stringify({
+        status: 'failed',
+        error: result.error,
+        cliVersion: result.cliVersion,
+        diagnostic: result.diagnostic,
+        retry: false,
+      }) + '\n'
+    );
     process.exitCode = 1;
     return;
   }
@@ -381,6 +534,7 @@ async function runStandaloneCli(argv: string[]) {
       event: 'received',
       agent: v.to,
       permission,
+      cliVersion: result.cliVersion,
       session: result.session,
       reportedModel: result.reportedModel,
       reportPath: result.reportPath,

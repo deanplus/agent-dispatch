@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,6 +31,10 @@ const SAMPLE_BODY = '  verified report body\nline two\n';
 const STUB_CODE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === '--version') {
+  process.stdout.write((process.env.AGY_STUB_VERSION || '1.6.4') + '\\n');
+  process.exit(0);
+}
 const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
 const scenario = process.env.SCENARIO || 'ok';
 const id = '${SESSION_ID}';
@@ -35,12 +48,25 @@ const body =
   scenario === 'obj-body' ? { secret: 'do not leak' } :
   ${JSON.stringify(SAMPLE_BODY)};
 
+const emittedId =
+  scenario === 'mismatch' ? '11111111-1111-4111-8111-111111111111' :
+  scenario === 'non-uuid' ? 'not-a-native-uuid' :
+  id;
+
 if (args[0] === 'exec') {
-  emit({ type: 'thread.started', thread_id: scenario === 'mismatch' ? 'wrong-id' : id });
+  emit({ type: 'thread.started', thread_id: emittedId });
   if (scenario === 'malformed') process.stdout.write('not-json\\n');
-  if (scenario !== 'missing-report') {
-    const idx = args.indexOf('--output-last-message');
-    if (idx !== -1 && typeof body === 'string') fs.writeFileSync(args[idx + 1], body);
+  const idx = args.indexOf('--output-last-message');
+  if (idx !== -1) {
+    if (scenario === 'symlink-report') {
+      const target = args[idx + 1] + '.target';
+      fs.writeFileSync(target, 'outside target', { mode: 0o644 });
+      fs.symlinkSync(target, args[idx + 1]);
+    } else if (scenario !== 'missing-report' && typeof body === 'string') {
+      // Simulate ordinary codex write under permissive umask (0644)
+      fs.writeFileSync(args[idx + 1], body, { mode: 0o644 });
+      fs.chmodSync(args[idx + 1], 0o644);
+    }
   }
   if (scenario === 'turn-failed') {
     emit({ type: 'turn.failed' });
@@ -51,18 +77,18 @@ if (args[0] === 'exec') {
     emit({ type: 'turn.completed' });
   }
 } else {
-  emit({ event: 'init', conversation_id: scenario === 'mismatch' ? 'wrong-id' : id, init: { model: 'gemini-4-neon-low' } });
+  emit({ event: 'init', conversation_id: emittedId, init: { model: 'gemini-4-neon-low' } });
   if (scenario === 'malformed') process.stdout.write('not-json\\n');
   if (scenario === 'error-event') {
     emit({ event: 'error', message: 'secret error' });
-    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: body } });
+    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: emittedId, response: body } });
   } else if (scenario === 'result-error') {
-    emit({ event: 'result', result: { status: 'ERROR', conversation_id: id, response: '' } });
+    emit({ event: 'result', result: { status: 'ERROR', conversation_id: emittedId, response: '' } });
   } else if (scenario === 'trailing-event') {
-    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: body } });
+    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: emittedId, response: body } });
     emit({ event: 'step_update' });
   } else if (scenario !== 'missing-terminal') {
-    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: body } });
+    emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: emittedId, response: body } });
   }
 }
 if (scenario === 'nonzero') process.exitCode = 7;
@@ -82,22 +108,28 @@ function makeSandbox(t) {
   const origPath = process.env.PATH;
   const origRecord = process.env.RECORD;
   const origScenario = process.env.SCENARIO;
+  const origVer = process.env.AGY_STUB_VERSION;
+  const origUmask = process.umask(0o022);
   t.after(() => {
+    process.umask(origUmask);
     process.env.PATH = origPath;
     if (origRecord === undefined) delete process.env.RECORD;
     else process.env.RECORD = origRecord;
     if (origScenario === undefined) delete process.env.SCENARIO;
     else process.env.SCENARIO = origScenario;
+    if (origVer === undefined) delete process.env.AGY_STUB_VERSION;
+    else process.env.AGY_STUB_VERSION = origVer;
   });
   return {
     dir,
     binDir,
     workDir,
     recordFile,
-    setEnv(scenario = 'ok') {
+    setEnv(scenario = 'ok', agyVersion = '1.6.4') {
       process.env.PATH = `${binDir}:${origPath}`;
       process.env.RECORD = recordFile;
       process.env.SCENARIO = scenario;
+      process.env.AGY_STUB_VERSION = agyVersion;
     },
     launches() {
       return existsSync(recordFile)
@@ -107,7 +139,7 @@ function makeSandbox(t) {
   };
 }
 
-test('buildCliCommand defaults to read-only, enforces fail-closed codex read-only, and orders resume flags', () => {
+test('buildCliCommand defaults to read-only, enforces fail-closed codex read-only, strict UUID resume, and flag ordering', () => {
   const agyRo = buildCliCommand({
     agent: 'agy_cli',
     prompt: 'inspect file',
@@ -136,6 +168,18 @@ test('buildCliCommand defaults to read-only, enforces fail-closed codex read-onl
   assert.ok(!agyRo.includes('--dangerously-skip-permissions'));
   const parsedDeny = JSON.parse(AGY_READ_ONLY_SETTINGS).permissions.deny;
   assert.ok(parsedDeny.includes('write_file(*)') && parsedDeny.includes('edit_file(*)') && parsedDeny.includes('command(*)'));
+
+  // Non-UUID resume identifiers must be rejected before spawn
+  for (const badResume of ['not-a-native-uuid', 'latest', 'my-thread-name']) {
+    assert.throws(
+      () => buildCliCommand({ agent: 'agy_cli', prompt: 'hi', resume: badResume }),
+      /UUID/
+    );
+    assert.throws(
+      () => buildCliCommand({ agent: 'codex_cli', prompt: 'hi', permissionProfile: 'unrestricted', resume: badResume }),
+      /UUID/
+    );
+  }
 
   const agyUnrestricted = buildCliCommand({
     agent: 'agy_cli',
@@ -201,9 +245,9 @@ test('buildCliCommand defaults to read-only, enforces fail-closed codex read-onl
   ]);
 });
 
-test('runCliCommand prevents expectedCommand from bypassing permissionProfile', async (t) => {
+test('runCliCommand prevents expectedCommand bypass and rejects unverified agy read-only version', async (t) => {
   const sb = makeSandbox(t);
-  sb.setEnv('ok');
+  sb.setEnv('ok', '1.6.4');
   const unrestrictedCmd = buildCliCommand({
     agent: 'agy_cli',
     prompt: 'hello',
@@ -221,11 +265,25 @@ test('runCliCommand prevents expectedCommand from bypassing permissionProfile', 
     /不一致/
   );
   assert.deepEqual(sb.launches(), []);
+
+  // Unverified agy version MUST fail closed in read-only mode with zero -p launch
+  sb.setEnv('ok', '2.0.0-unverified');
+  await assert.rejects(
+    () =>
+      runCliCommand({
+        agent: 'agy_cli',
+        prompt: 'hello',
+        permissionProfile: 'read-only',
+        cwd: sb.workDir,
+      }),
+    /fail-closed/
+  );
+  assert.deepEqual(sb.launches(), []);
 });
 
-test('runCliCommand executes agy_cli and codex_cli cleanly and handles resume/profile switch', async (t) => {
+test('runCliCommand enforces 0600 private regular report files for both CLIs and handles resume/profile switch', async (t) => {
   const sb = makeSandbox(t);
-  sb.setEnv('ok');
+  sb.setEnv('ok', '1.6.4');
   const started = [];
   const r1 = await runCliCommand({
     agent: 'agy_cli',
@@ -235,8 +293,10 @@ test('runCliCommand executes agy_cli and codex_cli cleanly and handles resume/pr
   });
   assert.equal(r1.ok, true);
   assert.equal(r1.session, SESSION_ID);
+  assert.equal(r1.cliVersion, '1.6.4');
   assert.equal(r1.reportedModel, 'gemini-4-neon-low');
   assert.equal(readFileSync(r1.reportPath, 'utf8'), SAMPLE_BODY);
+  assert.equal(lstatSync(r1.reportPath).mode & 0o777, 0o600);
   assert.equal(started.length, 1);
 
   // Resume agy_cli switching from unrestricted -> read-only
@@ -250,8 +310,9 @@ test('runCliCommand executes agy_cli and codex_cli cleanly and handles resume/pr
   assert.equal(r2.ok, true);
   assert.equal(r2.session, SESSION_ID);
   assert.notEqual(r2.reportPath, r1.reportPath);
+  assert.equal(lstatSync(r2.reportPath).mode & 0o777, 0o600);
 
-  // codex_cli unrestricted resume
+  // codex_cli unrestricted resume: stub writes 0644 under umask 022, transport MUST enforce 0600
   const expectedCodex = buildCliCommand({
     agent: 'codex_cli',
     prompt: 'review patch',
@@ -269,12 +330,56 @@ test('runCliCommand executes agy_cli and codex_cli cleanly and handles resume/pr
   assert.equal(r3.ok, true);
   assert.equal(r3.session, SESSION_ID);
   assert.equal(readFileSync(r3.reportPath, 'utf8'), SAMPLE_BODY);
+  assert.equal(lstatSync(r3.reportPath).isFile(), true);
+  assert.equal(lstatSync(r3.reportPath).mode & 0o777, 0o600);
   const lastLaunch = sb.launches().at(-1);
   assert.equal(lastLaunch.args[lastLaunch.args.indexOf('--output-last-message') + 1], r3.reportPath);
+
+  // codex_cli retained failure file must also be tightened to 0600
+  sb.setEnv('nonzero', '1.6.4');
+  const r4 = await runCliCommand({
+    agent: 'codex_cli',
+    prompt: 'fail with partial report',
+    permissionProfile: 'unrestricted',
+    cwd: sb.workDir,
+  });
+  assert.equal(r4.ok, false);
+  const retained = join(r4.reportDir, 'review.md');
+  assert.equal(lstatSync(retained).mode & 0o777, 0o600);
+
+  // codex_cli symlink report must be rejected without reading symlink target
+  sb.setEnv('symlink-report', '1.6.4');
+  const r5 = await runCliCommand({
+    agent: 'codex_cli',
+    prompt: 'symlink report',
+    permissionProfile: 'unrestricted',
+    cwd: sb.workDir,
+  });
+  assert.equal(r5.ok, false);
+  assert.ok(r5.diagnostic.problems.some((p) => p.includes('非受限') || p.includes('不是受限普通文件')));
 });
 
-test('runCliCommand returns bounded structured diagnostics without leaking stderr or payloads on failure', async (t) => {
+test('runCliCommand rejects non-UUID session events before onStarted and returns bounded diagnostics', async (t) => {
   const sb = makeSandbox(t);
+  for (const [agent, perm] of [
+    ['agy_cli', 'read-only'],
+    ['codex_cli', 'unrestricted'],
+  ]) {
+    sb.setEnv('non-uuid', '1.6.4');
+    const started = [];
+    const res = await runCliCommand({
+      agent,
+      prompt: 'test non-uuid',
+      permissionProfile: perm,
+      cwd: sb.workDir,
+      onStarted: (info) => started.push(info),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(started.length, 0, `${agent} must not emit onStarted for non-UUID session`);
+    assert.equal(res.session, null);
+    assert.ok(res.diagnostic.problems.includes('会话 ID 异常或不匹配'));
+  }
+
   for (const [agent, perm, scenario, expectTerminal] of [
     ['agy_cli', 'read-only', 'nonzero', 'success'],
     ['agy_cli', 'read-only', 'malformed', 'success'],
@@ -292,7 +397,7 @@ test('runCliCommand returns bounded structured diagnostics without leaking stder
     ['codex_cli', 'unrestricted', 'trailing-event', 'success'],
     ['codex_cli', 'unrestricted', 'mismatch', 'success'],
   ]) {
-    sb.setEnv(scenario);
+    sb.setEnv(scenario, '1.6.4');
     const res = await runCliCommand({
       agent,
       prompt: 'test',
@@ -308,11 +413,17 @@ test('runCliCommand returns bounded structured diagnostics without leaking stder
   }
 });
 
-test('standalone CLI send defaults to read-only for agy_cli and fails closed for codex_cli read-only', (t) => {
+test('standalone CLI send enforces default read-only, strict UUID resume, and rejects duplicate options', (t) => {
   const sb = makeSandbox(t);
   const promptFile = join(sb.dir, 'prompt.txt');
   writeFileSync(promptFile, 'Summarize the workspace safely.');
-  const env = { ...process.env, PATH: `${sb.binDir}:${process.env.PATH}`, RECORD: sb.recordFile, SCENARIO: 'ok' };
+  const env = {
+    ...process.env,
+    PATH: `${sb.binDir}:${process.env.PATH}`,
+    RECORD: sb.recordFile,
+    SCENARIO: 'ok',
+    AGY_STUB_VERSION: '1.6.4',
+  };
 
   const okRun = spawnSync(
     process.execPath,
@@ -324,10 +435,38 @@ test('standalone CLI send defaults to read-only for agy_cli and fails closed for
   assert.equal(events[0].event, 'started');
   assert.equal(events[1].event, 'received');
   assert.equal(events[1].permission, 'read-only');
+  assert.equal(events[1].cliVersion, '1.6.4');
   assert.equal(readFileSync(events[1].reportPath, 'utf8'), SAMPLE_BODY);
+  assert.equal(lstatSync(events[1].reportPath).mode & 0o777, 0o600);
+
+  const launchesBefore = sb.launches().length;
+  // Duplicate --permission must fail with zero launch
+  const dupPerm = spawnSync(
+    process.execPath,
+    [
+      '--experimental-strip-types', transportScript, 'send',
+      '--to', 'agy_cli', '--cwd', sb.workDir, '--prompt-file', promptFile,
+      '--permission', 'read-only', '--permission', 'unrestricted',
+    ],
+    { env, encoding: 'utf8', timeout: 10000 }
+  );
+  assert.equal(dupPerm.status, 1);
+  assert.match(JSON.parse(dupPerm.stdout).error, /重复参数/);
+
+  // Non-UUID --resume must fail with zero launch
+  const badResume = spawnSync(
+    process.execPath,
+    [
+      '--experimental-strip-types', transportScript, 'send',
+      '--to', 'agy_cli', '--cwd', sb.workDir, '--prompt-file', promptFile,
+      '--resume', 'not-a-native-uuid',
+    ],
+    { env, encoding: 'utf8', timeout: 10000 }
+  );
+  assert.equal(badResume.status, 1);
+  assert.match(JSON.parse(badResume.stdout).error, /UUID/);
 
   // Default codex_cli send uses read-only and must fail closed without launching codex
-  const launchesBefore = sb.launches().length;
   const blockedCodex = spawnSync(
     process.execPath,
     ['--experimental-strip-types', transportScript, 'send', '--to', 'codex_cli', '--cwd', sb.workDir, '--prompt-file', promptFile],
