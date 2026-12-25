@@ -6,25 +6,30 @@ allowed-tools: gmail
 
 # agent-dispatch
 
-Dispatch structured tasks, cross-model reviews, and multi-round follow-ups across external agents and bots using the `agent-dispatch/v1` 9-field envelope protocol (`v1.7`, Gemini watcher spec `trigger-v1.7-r2`).
+Unified cross-agent communication and task dispatch skill covering two transport layers:
+- **Remote / asynchronous envelope transport (`agent-dispatch/v1`, `v1.7`, Gemini watcher spec `trigger-v1.7-r2`)**: 9-field plain-text/file-drop dispatch across external apps/bots (`dot`, `gemini_app`, `grok`, `duet`, `antigravity` Gmail host).
+- **Host-local synchronous CLI transport (`host-local CLI only`, `references/agents/local-cli.md` + `scripts/local_cli_transport.mts`)**: direct subprocess invocation of local CLIs (`agy_cli`, `codex_cli`) using native flags, JSONL stream parsing, session UUID resume, and bounded diagnostics—never wrapping local CLI calls in the 9-field email envelope.
 
-Note on frontmatter: `allowed-tools: gmail` is a Gemini skill runtime hint only; never assume Gmail, subagent, bounded-sleep, or `schedules:*` tools exist on every host.
+Note on frontmatter: `allowed-tools: gmail` is a Gemini skill runtime hint only; never assume Gmail, subagent, bounded-sleep, `schedules:*`, or host-local CLI binaries exist on every host.
 
 ## When to Use
 
 - The user invokes `/agent-dispatch`, `/to-agent <target>`, `/to-dot`, `/to-grok`, `/to-duet`, or `/to-antigravity`.
-- The user explicitly asks to send, hand off, or follow up on a task or cross-model review with an external agent/bot (`dot`, `grok`, `duet`, `gemini_app`, `antigravity`), or manage cross-agent inbound triggers.
-- **Scope boundary**: Never trigger for same-host internal subagent delegation.
+- The user explicitly asks to send, hand off, or follow up on a task or cross-model review with an external agent/bot (`dot`, `grok`, `duet`, `gemini_app`, `antigravity`, or host-local `agy_cli`/`codex_cli`), or manage cross-agent inbound triggers.
+- **Scope boundary**: `agent-dispatch` owns **transport & communication only** (send, receive, verification, resume, error handling) and defaults to **`read-only`** at both layers (local CLI / remote peer execution defaults to read-only, and async initiator receipt-handling `review_mode` defaults to `read-only`). Upper-layer workflows own review policy, phase/batch business round budgets, explicit scoped write overrides (for authorized local CLIs or local-accessible peers only), and external archiving. Never trigger for same-host internal subagent delegation.
 
 ## Canonical `agent_id` Mapping
 
 Protocol `from` and `to` always use canonical underscore IDs (`^[a-z0-9_]{1,32}$`):
 
-- `dot` (`dots`, `/to-dot`) -> `references/agents/dot.md` (`active`)
-- `gemini_app` (`gemini`, `gemini-app`) -> `references/agents/gemini-app.md` (`active`, `trigger-v1.7-r2`)
-- `antigravity` (`agy`, `/to-antigravity`) -> `references/agents/antigravity.md` (`active`; local initiator + polled receipt receiver; not an unsolicited auto-waking inbound target)
-- `grok` (`grok_bot`, `grok-bot`, `/to-grok`) -> `references/agents/grok.md` (`active`)
-- `duet` (`claude_duet`, `claude-duet`, `/to-duet`) -> `references/agents/duet.md` (`planned`)
+- **Remote / async envelope peers (`agent-dispatch/v1`)**:
+  - `dot` (`dots`, `/to-dot`) -> `references/agents/dot.md` (`active`)
+  - `gemini_app` (`gemini`, `gemini-app`) -> `references/agents/gemini-app.md` (`active`, `trigger-v1.7-r2`)
+  - `antigravity` (`/to-antigravity`) -> `references/agents/antigravity.md` (`active`; local Gmail initiator + polled receipt receiver; not an unsolicited auto-waking inbound target)
+  - `grok` (`grok_bot`, `grok-bot`, `/to-grok`) -> `references/agents/grok.md` (`active`)
+  - `duet` (`claude_duet`, `claude-duet`, `/to-duet`) -> `references/agents/duet.md` (`planned`)
+- **Host-local synchronous CLI peers (`host-local CLI only`, skip on cloud hosts)**:
+  - `agy_cli` / `codex_cli` -> `references/agents/local-cli.md` + `scripts/local_cli_transport.mts` (`active`; native flags + JSONL + UUID resume, no 9-field envelope, `read-only` default with fail-closed enforcement on unverified profiles)
 - New adapter template -> `references/agents/_template.md`
 - Shared protocol gates, initiator review contract & trigger/poller templates -> `references/inbound-triggers.md`
 - Envelopes & payloads -> `assets/templates/envelope-email-plain.txt`, `assets/templates/envelope-file-drop.md`, `assets/templates/task-payloads.md`
@@ -37,7 +42,7 @@ Protocol `from` and `to` always use canonical underscore IDs (`^[a-z0-9_]{1,32}$
      - **`antigravity`**: `references/agents/antigravity.md` (§1–§6) + `references/inbound-triggers.md` §1.1–§1.2 (host-local `gmail` CLI, two-stage `schedule`/`manage_task`, atomic JSON ledger, deterministic helper `scripts/dispatch_tool.py`).
      - **`dot`**: `references/agents/dot.md` + `references/inbound-triggers.md` (§1, §1.1, §2). Platform positive owner auth + allowlist; terminates on valid receipts without a review loop.
      - **`gemini_app`**: `references/agents/gemini-app.md` (authoritative spec) + `references/inbound-triggers.md` (§1, §1.1, §1.2, §3). Strictly separate trusted manual resume, Fast-Path control callbacks, and untrusted inbound wakes (`gemini-app.md §2.2`).
-   - For new outbound dispatches or follow-ups, continue to Steps 2–5.
+   - For host-local synchronous CLI targets (`agy_cli`, `codex_cli`), load `references/agents/local-cli.md` and use `scripts/local_cli_transport.mts` directly (skipping Steps 3–5's 9-field email envelope and inbox watcher). For remote/async outbound dispatches or follow-ups, continue to Steps 2–5.
 
 2. **Resolve outbound adapters and capability fallbacks**:
    - Load **only** needed files (`get_skill_resources` in Gemini; relative reads locally):
@@ -63,7 +68,7 @@ Protocol `from` and `to` always use canonical underscore IDs (`^[a-z0-9_]{1,32}$
 
 5. **Verify symmetry, deliver, and conditionally start a watcher**:
    - Subject / H1 symmetry: `[DISPATCH][<task_slug>] <short title>` for `kind: request` (no `[receipt]`), and `[DISPATCH][<task_slug>] <short title> [receipt]` for `kind: receipt`. Verify all 9 fields and `task_slug` match.
-   - Deliver via the sender adapter's outbound tool and approval flow, reporting honestly whether sent or awaiting confirmation. Start a conversation-bound receipt watcher **only after confirmed delivery** of `kind: request` + `reply_policy: reply-once` to an active auto-waking email target (`dot`, `grok`; never for `no-reply`, `closure-notice`, `receipt`, `planned`, unsolicited `antigravity`, or cancelled/unconfirmed sends) per `gemini-app.md §1–§2` or `antigravity.md §1, §3–§4`. Lock `review_mode` (`read-only` default), deduplicate on `(peer_email, task_slug)`, and confirm ownership via read-back.
+   - Deliver via the sender adapter's outbound tool and approval flow, reporting honestly whether sent or awaiting confirmation. Start a conversation-bound receipt watcher **only after confirmed delivery** of `kind: request` + `reply_policy: reply-once` to an active auto-waking email target (`dot`, `grok`; never for `no-reply`, `closure-notice`, `receipt`, `planned`, unsolicited `antigravity`, or cancelled/unconfirmed sends) per `gemini-app.md §1–§2` or `antigravity.md §1, §3–§4`. Lock `review_mode` (`read-only` default for initiator receipt handling; target peer execution likewise defaults to `read-only` unless an upper-layer workflow explicitly grants scoped local fixes/commits for a local-accessible peer inside the authenticated body—never overriding top 9 headers or authorizing trigger/config edits or `git push`), deduplicate on `(peer_email, task_slug)`, and confirm ownership via read-back.
 
 ## Gotchas
 

@@ -169,16 +169,28 @@ def check_all() -> list[str]:
             if stage not in txt:
                 errors.append(f"{rel} missing 7-stage field {stage!r}")
 
-    # 6. Zero leaked absolute home paths in docs & zero private real Gmail IDs in any repo file
-    for doc_path in [REPO_ROOT / "README.md", *skill_dir.rglob("*.md"), *skill_dir.rglob("*.txt")]:
-        txt = doc_path.read_text(encoding="utf-8")
+    # 6. Zero leaked absolute home paths in docs/scripts/tests & zero private real Gmail IDs in any repo file
+    for scan_path in [
+        REPO_ROOT / "README.md",
+        *skill_dir.rglob("*.md"),
+        *skill_dir.rglob("*.txt"),
+        *skill_dir.rglob("*.mts"),
+        *skill_dir.rglob("*.mjs"),
+        *(REPO_ROOT / "tests").rglob("*.mts"),
+        *(REPO_ROOT / "tests").rglob("*.mjs"),
+    ]:
+        if not scan_path.is_file() or "__pycache__" in scan_path.parts:
+            continue
+        txt = scan_path.read_text(encoding="utf-8")
         if RE_ABS_HOME.search(txt):
-            errors.append(f"absolute home path leaked in {doc_path.relative_to(REPO_ROOT)}")
+            errors.append(f"absolute home path leaked in {scan_path.relative_to(REPO_ROOT)}")
 
     for code_or_doc in [
         REPO_ROOT / "README.md",
         *skill_dir.rglob("*"),
         *(REPO_ROOT / "tests").rglob("*.py"),
+        *(REPO_ROOT / "tests").rglob("*.mts"),
+        *(REPO_ROOT / "tests").rglob("*.mjs"),
         *(REPO_ROOT / "scripts").rglob("*.py"),
     ]:
         if not code_or_doc.is_file() or "__pycache__" in code_or_doc.parts:
