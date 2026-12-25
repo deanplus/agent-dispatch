@@ -116,11 +116,12 @@ Before **every** resumed side effect (from either Trusted Manual Session Resume 
      - `awaiting_confirmation` | `unknown` -> positive unique bound `in:sent` `PLAIN_TEXT` + `SENT` read-back resolves to `sent` and finalizes below; absent `SENT` or uncertainty halts and escalates (never pop a second card).
      - `sent` | `skipped_by_user` | `not_applicable` -> immediately finalize `terminal_closure_intent = completed`, `task_state = closed`, round `status = completed` without popping any card.
 - **Follow-Up Recovery (`followup_handoff_state in {pending_teardown, pending_card, card_in_flight, sent_pending_watcher, unknown}`; excludes initial `mode: new` dispatch with `followup_handoff_state == none` and `cancelled_by_user`, while explicitly covering legitimate Round 1 -> Round 2 handoffs once a pending handoff intent is persisted)**:
-  - Verify ownership, non-conflict (via fresh census above), explicit grants (`source_verified` P4 or scoped `user_action_auth`), prior artifacts, and stopped old `listener_id` (if any):
-    - `pending_teardown` -> finish authorized teardown + read-back (halt on missing grant/failure/unknown) -> `pending_card`.
-    - `pending_card` -> check `in:sent` first; if confirmed unsent and `send_followup` authorized, set `card_in_flight` and pop 1 card with `fixed_next_request_id`.
-    - `card_in_flight` | `unknown` -> positive unique bound `in:sent` `PLAIN_TEXT` + `SENT` read-back resolves to `sent_pending_watcher` (initializing round `N+1` record if not yet created) and continues below; absent `SENT` or uncertainty halts and escalates (never pop a second card).
-    - `sent_pending_watcher` -> check `conversations:list` & `schedules:list` to avoid duplicates; ensure round `N+1` record exists, start capability-appropriate watcher (or `manual_required`), and finalize round `N` (`completed`).
+  - Verify ownership, non-conflict (via fresh census above), explicit grants (`source_verified` P4 or scoped `user_action_auth`), and prior artifacts:
+    - `pending_teardown` -> accept either a uniquely verified still-active owned `listener_id` + explicit teardown authority (`source_verified` P4 or `teardown_owned_listener`/informed composite grant) to delete/pause + read back, OR an already-demonstrably stopped `listener_id` (backfill `listener_cleanup_state`), then advance to `pending_card` (halt on missing grant, ownership uncertainty, or failed/unknown teardown).
+    - Post-teardown branches (`pending_card`, `card_in_flight`, `unknown`, `sent_pending_watcher`) strictly require confirmed stopped old `listener_id` (or `not_mounted`):
+      - `pending_card` -> check `in:sent` first; if confirmed unsent and `send_followup` authorized, set `card_in_flight` and pop 1 card with `fixed_next_request_id`.
+      - `card_in_flight` | `unknown` -> positive unique bound `in:sent` `PLAIN_TEXT` + `SENT` read-back resolves to `sent_pending_watcher` (initializing round `N+1` record if not yet created) and continues below; absent `SENT` or uncertainty halts and escalates (never pop a second card).
+      - `sent_pending_watcher` -> check `conversations:list` & `schedules:list` to avoid duplicates; ensure round `N+1` record exists, start capability-appropriate watcher (or `manual_required`), and finalize round `N` (`completed`).
 
 ### 2.4 Unified Round-Level Effect Admission Gate & Competing-Receipt Guard
 
