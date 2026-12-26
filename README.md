@@ -52,6 +52,8 @@ Report missing, malformed, conflicting and late replies per peer. A reply from o
 
 Supply one consistent snapshot per request to `stats`. It counts identical copies once, separates mailboxes even if the role is the same, and rejects inconsistent observations of the same request. Missing or out-of-range timestamps leave the duration unknown.
 
+In a [live test with manual Gmail polling](CHANGELOG.md), Dot completed a follow-up while Grok's first receipt was still pending. For ordinary tasks, `--group-id` labels related requests. Only a formal review binding supplies the phase and business round needed for group completion statistics.
+
 For formal reviews, a scan with one matching reply and a malformed candidate returns `status: deferred` from `ledger record-receipt` before first acceptance. Keep polling. A clean scan of the same reply can establish the proof. A different reply still triggers conflict handling. Cancellation stops new acceptance. In the archive, replay the original attempt number to restore missing evidence. A new vote requires a new reply.
 
 ### When Grok merges header lines
@@ -76,6 +78,7 @@ This project is licensed under the [MIT License](LICENSE). The [Skill copy](skil
 ## Directory Structure
 
 - `README.md`: Protocol overview, agent matrix, staged evidence table, `F1–F9` / `G1–G11` baselines, empirical records, and roadmap
+- [Change log](CHANGELOG.md) and [active acceptance checks](todo.md)
 - `skills/agent-dispatch/` (15 skill files):
   - `LICENSE`: MIT license and copyright notice
   - `SKILL.md`: Lightweight cross-platform router, dual-transport boundary, and 9-field header contract
@@ -96,7 +99,7 @@ This project is licensed under the [MIT License](LICENSE). The [Skill copy](skil
 
 | Stage | Target | Expected | Directly Observed Status | Verification Requirement |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Local Repo** | `<repo-root>` (`agent-dispatch`) | `v1.7` (`trigger-v1.7-r2`) + Antigravity polling/CLI & host-local CLI transport | **Local package updated & statically checked** (22 tracked repo files / 15 skill files + `tests/` & `scripts/check_docs.py`; static, unit, cross-repo archive integration, and `agy 1.6.4` live read-only write-denial tests; `codex_cli` read-only remains fail-closed pending live quota-unblocked testing) | `unittest`, `node --test`, `scripts/check_docs.py` frozen SHA-256 checks & cross-model review |
+| **1. Local Repo** | `<repo-root>` (`agent-dispatch`) | `v1.7` (`trigger-v1.7-r2`) + Antigravity polling/CLI & host-local CLI transport | **Local package updated & statically checked** (24 tracked repo files / 15 skill files + `tests/` & `scripts/check_docs.py`). Static, unit, cross-repo archive integration, and `agy 1.6.4` live read-only write-denial tests. `codex_cli` read-only remains fail-closed pending live quota-unblocked testing. | `unittest`, `node --test`, `scripts/check_docs.py` frozen SHA-256 checks & cross-model review |
 | **2. Remote Skill Store** | Gemini skill store `agent-dispatch` | `trigger-v1.7-r2` | The owner confirmed sync and hash checks for the prior package on 2026-12-26. We have not independently read back that deployment or synced the current `SKILL.md` changes. Watcher operation requires separate verification. | Verify `spec_revision` and SHA-256 digests on read-back |
 | **3a. Legacy Global Listener** | Legacy fixed-session listener | Retired | **Deleted & verified empty via `schedules:list(include_all=true)`** | Full schedule list read-back |
 | **3b. Fast-Path & Fallback** | Initiating session `(peer_email, task_slug)` | `trigger-v1.7-r2` | **Pre-refactor `v1.7` live observations**: 3-poll smoke test, multi-round Fast-Path captures, one Stage 1 timeout -> Stage 2 mount -> Stage 3 teardown clean. **Post-refactor `trigger-v1.7-r2` live `G1–G11` pending** | Read back installed spec digests and test `G1–G11` live with `schedules:list` read-back |
@@ -168,5 +171,6 @@ Verify independently on live runs after checking the installed `trigger-v1.7-r2`
 - [x] Add host-local synchronous CLI transport (`skills/agent-dispatch/scripts/local_cli_transport.mts`, `references/agents/local-cli.md`, `tests/test_local_cli_transport.mjs`) unifying `agy_cli` and `codex_cli` communication under `agent-dispatch` with `read-only` default, fail-closed unverified profile enforcement, and decoupled workflow/protocol boundaries
 - [x] Add `Review-Binding-v1` request binding, safe single-file `--out-accepted-body`, offline `accepted-receipt` proof verification, POSIX `flock` ledger mutual exclusion + `--ledger-root`, Grok merged-header line-1 diagnostics, offline read-only `stats`, and cross-repo integration tests with `review-archive.mts`
 - [ ] Complete live adversarial write-denial verification for `codex_cli` `read-only` (fresh, resumed, and resumed-from-unrestricted) once Codex quota resets, then lift fail-closed guard if verified
-- [ ] Complete live acceptance for real dual-lane parallel dispatch (`dot` + `grok`), Grok outbound send / MIME comparison, Gemini missed-wake trace & `G1–G11`, F2 spoofed-identity, F6 live interruption, and `antigravity` two-stage polling / early `approved` stop / `AGY_UNATTENDED` draft / F1–F9
+- [x] Verify overlapping Dot and Grok mail requests, Dot follow-up, receipt deduplication and per-request timing with manual polling
+- [ ] Verify [multi-session polling and formal review rounds](todo.md), Grok draft / sent / received MIME, Gemini App missed wake & `G1–G11`, F2 spoofed-identity, F6 live interruption, and `antigravity` two-stage polling / early `approved` stop / `AGY_UNATTENDED` draft / F1–F9
 - [ ] Complete full F1–F9 live acceptance for **Grok Bot** and integrate **Claude Duet** asynchronous channels and bidirectional local CLI adapters
