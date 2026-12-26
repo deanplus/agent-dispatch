@@ -5,7 +5,7 @@ Keep raw mail, account identities and private ledgers outside Git. Start with th
 ## Work to complete
 
 - [ ] **P0 · Consumer ownership.** Local Antigravity sidecars have zero Gmail/dispatch listeners and three-session shared-root mutual exclusion passed without outbound mail; still confirm no external cloud or other-device broad watch wakes on scoped mail, coordinate any approved exclusion with read-back, and reconcile the historical idle Grok ledger with its original owner before cleanup.
-- [ ] **P1 · Grok formatting.** Match a failing draft input to its original sent and received MIME. R2 had two prose fields on one line and all nine envelope headers intact; a subsequent live probe kept 27c and 45c lines intact while merging a 72c prose line with the next line (`outbound_draft_input`). Without captured draft/sent MIME the rewrite stage remains unknown. Test one variable at a time and keep owner-only Send and strict admission.
+- [ ] **P1 · Grok formatting.** Match a failing draft input to its original sent and received MIME. R2 had two prose fields on one line and all nine envelope headers intact; a subsequent live probe kept 27c and 45c lines intact while merging a 72c prose line with the next line (`outbound_draft_input`), and Grok's own Sent copy showed the same merge alongside Gmail's Amazon SES DKIM-signed `text/plain`—narrowing the rewrite to between draft-tool submission and SES signing (excluding reader-only display). Without raw draft-card captures and sender MIME, the composer vs. mail-backend split and earlier 5-line merged header failures remain open. Test one variable at a time and keep owner-only Send and strict admission.
 
 ## Awaiting acceptance
 
