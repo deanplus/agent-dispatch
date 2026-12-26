@@ -2711,6 +2711,14 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("receipt trust is inconsistent with ledger authorization or authentication", bad_proof["errors"])
 
+        # Invalid --poll-id must fail closed instead of silently dropping poll telemetry.
+        rc, bad_pid = self.run_cli(
+            "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
+            "--poll-id", "bad poll id",
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid --poll-id", bad_pid["errors"][0])
+
         # Subsequent duplicate/empty poll does NOT overwrite first acceptance_proof or timestamps
         rc, _ = self.run_cli(
             "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,

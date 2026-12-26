@@ -3256,6 +3256,8 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             emit({"ok": False, "errors": bind_errs}, 2)
         if ledger.get("cancel_requested") or ledger.get("task_state") != "active":
             emit({"ok": False, "errors": ["cannot record a poll after cancellation or closure"]}, 2)
+        if args.poll_id is not None and not RE_POLL_ID.fullmatch(args.poll_id):
+            emit({"ok": False, "errors": [f"invalid --poll-id: {args.poll_id!r}"]}, 2)
 
         req_id = ledger["current_request_id"]
         dedup = vr.get("dedup_status")

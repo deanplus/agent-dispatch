@@ -25,7 +25,7 @@ Proposal round 2 used the same 3,958-byte local file and baseline for both revie
 
 **Polling correction.** The desktop trace shows 30 Stage B wakes and 28 searches. Only two searches had an associated tick check and duplicate verification. They reused Stage A bodies and each returned `newly_accepted: false`. The other 26 searches checked IDs only. Closure repeated both searches with cached bodies. The final task list was empty. Fresh per-tick checks and fresh closure reads remain unverified. A later independent fetch matched both archived replies.
 
-**Acceptance fixes.** Align group completion with cancellation in progress and ledger-wide conflicts. Detect reused receipt IDs and inconsistent send snapshots across cutoffs. Preserve fractional confirmation times and deferred first observations. Report incomplete poll coverage and separate shared search cost from request-level observations.
+**Acceptance fixes.** Align group completion with cancellation in progress and ledger-wide conflicts. Detect reused receipt IDs and inconsistent send snapshots across cutoffs. Preserve fractional confirmation times and deferred first observations. Report incomplete poll coverage and separate shared search cost from request-level observations. Reject malformed `--poll-id` inputs in `ledger record-receipt`. Document the interactive desktop sandbox check showing shell-set `AGY_UNATTENDED=1` does not block `gmail mutate send` before reaching the Gmail API.
 
 ### Ordinary mail check on 2026-12-26
 
