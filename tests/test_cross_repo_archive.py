@@ -375,6 +375,11 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         })
         self.assertEqual(rc, 0, rec_d)
 
+        # This is a new vote number, not an exact replay. The same Gmail delivery cannot vote twice.
+        rc, replay_vote = self.run_archive("record", review_id, dict(grok_attempt, attempt=3))
+        self.assertEqual(rc, 1, replay_vote)
+        self.assertEqual(replay_vote["error"], "receipt_already_recorded")
+
         # Impl R1 (native codex -> final gemini) and publish
         rc, rec_i = self.run_archive("record", review_id, {
             "phase": "impl", "round": 1, "attempt": 1, "reviewer": "codex", "target": self.c2,
@@ -520,6 +525,23 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         # Use the real ledger shape, with request IDs deliberately out of transport order.
         dot = json.loads(Path(d1["ledger"]).read_text())
         grok = json.loads(Path(g1["ledger"]).read_text())
+        other = dict(dot, peer_email="second@example.invalid")
+        rc, separate = self.run_dispatch(
+            "stats", "--ledger", d1["ledger"], "--ledger", self.write_json("other.json", other),
+        )
+        self.assertEqual(rc, 0, separate)
+        self.assertEqual(separate["ledgers"]["overall"]["sample_count"], 4)
+        self.assertNotIn(other["peer_email"], json.dumps(separate))
+        stale = self.write_json("outdated.json", dict(dot, receipts={}))
+        for first, second in ((d1["ledger"], stale), (stale, d1["ledger"])):
+            rc, mismatch = self.run_dispatch("stats", "--ledger", first, "--ledger", second)
+            self.assertEqual(rc, 2)
+            self.assertIn("inconsistent ledger snapshots", mismatch["errors"][0])
+        invalid_time = json.loads(Path(d1["ledger"]).read_text())
+        invalid_time["sent_requests"]["sd_r1_111111"]["sent_internal_date_ms"] = 10 ** 360
+        rc, partial = self.run_dispatch("stats", "--ledger", self.write_json("invalid_time.json", invalid_time))
+        self.assertEqual(rc, 0, partial)
+        self.assertEqual(partial["ledgers"]["overall"]["missing_timing_count"], 1)
         dot["sent_requests"] = dict(reversed(list(dot["sent_requests"].items())))
         grok["receipts"]["sg_r1_333333"]["review_verdict"] = "approved"
 

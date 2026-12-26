@@ -50,6 +50,10 @@ The caller coordinates independent requests without introducing a daemon or queu
 
 Report missing, malformed, conflicting and late replies per peer. A reply from one peer cannot close another peer's round. Use `dispatch_tool.py stats --ledger ... [--csv ...] [--out-csv ...]` for offline anonymized counts, acceptance rates (confirmed sent `reply-once` denominator), retries vs. distinct reviewers, and median arrival / parallel completion times. Parallel duration requires local initiation and acceptance timestamps. Conflicting review bindings yield `binding_conflict`. Unanimous wire approval yields `quorum_approved` with `business_passed: null` pending the separate archive decision.
 
+Supply one consistent snapshot per request to `stats`. It counts identical copies once, separates mailboxes even if the role is the same, and rejects inconsistent observations of the same request. Missing or out-of-range timestamps leave the duration unknown.
+
+For formal reviews, a scan with one matching reply and a malformed candidate returns `status: deferred` from `ledger record-receipt` before first acceptance. Keep polling. A clean scan of the same reply can establish the proof. A different reply still triggers conflict handling. Cancellation stops new acceptance. In the archive, replay the original attempt number to restore missing evidence. A new vote requires a new reply.
+
 ### When Grok merges header lines
 
 In a December 2026 review, four versions of the same plan went to both peers. The two requests for each version were sent 1–16 seconds apart. The times below use Gmail `internalDate` for sent and received messages and include any approval delay.

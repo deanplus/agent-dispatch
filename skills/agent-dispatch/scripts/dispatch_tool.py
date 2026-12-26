@@ -4,7 +4,7 @@
 Hard safety boundary:
 - Local file I/O and deterministic validation ONLY.
 - Zero network calls, zero subprocess/gmail invocations, zero outbound send/draft/closure decisions.
-- Outputs structured JSON to stdout. Exit codes: 0 = ok, 2 = protocol/validation failure, 1 = CLI/I/O error.
+- Outputs structured JSON to stdout. Exit codes: 0 = ok, 2 = validation failure, 1 = CLI/I/O error, 3 = ledger busy.
 """
 
 from __future__ import annotations
@@ -143,15 +143,16 @@ def parse_utc_iso(value: Any) -> str | None:
         return None
 
 
+def valid_epoch_ms(raw: Any) -> int | None:
+    # Bound both JSON number and string inputs to representable UTC timestamps.
+    return raw if type(raw) is int and 0 <= raw <= 253402300799999 else None
+
+
 def parse_internal_date_ms(msg: dict[str, Any]) -> int | None:
     raw = msg.get("internalDate")
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        return raw if raw >= 0 else None
     if isinstance(raw, str) and RE_INTERNAL_DATE_MS.fullmatch(raw.strip()):
-        return int(raw.strip())
-    return None
+        raw = int(raw.strip())
+    return valid_epoch_ms(raw)
 
 
 def _is_allowed_system_alias(prefix: Path, st: os.stat_result) -> bool:
@@ -1685,6 +1686,15 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
         _run_verify_receipt(args, peer_email, peer_domain, local_agent_id, None)
 
 
+def prior_candidate(entry: dict[str, Any]) -> tuple[str, str] | None:
+    if entry.get("accepted_message_id") and entry.get("accepted_digest"):
+        return entry["accepted_message_id"], entry["accepted_digest"]
+    deferred = entry.get("deferred_candidate")
+    if isinstance(deferred, dict):
+        return deferred["message_id"], deferred["content_sha256"]
+    return None
+
+
 def historical_conflicts(ledger: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Compare only within each historical request, never promote late mail to acceptance."""
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -1696,8 +1706,8 @@ def historical_conflicts(ledger: dict[str, Any], messages: list[dict[str, Any]])
     for rid, items in groups.items():
         prior = (ledger.get("receipts") or {}).get(rid) or {}
         pairs = {(m["message_id"], m["content_sha256"]) for m in items}
-        if prior.get("accepted_message_id") and prior.get("accepted_digest"):
-            pairs.add((prior["accepted_message_id"], prior["accepted_digest"]))
+        if previous := prior_candidate(prior):
+            pairs.add(previous)
         if len(pairs) > 1:
             conflicts[rid] = items
     return conflicts
@@ -2039,10 +2049,9 @@ def _run_verify_receipt(
     if ledger is not None and target_request_id:
         ledger_receipt = (ledger.get("receipts") or {}).get(target_request_id)
         if isinstance(ledger_receipt, dict):
-            acc_mid = ledger_receipt.get("accepted_message_id")
-            acc_dig = ledger_receipt.get("accepted_digest")
-            if acc_mid and acc_dig and (acc_mid, acc_dig) not in pairs:
-                pairs[(acc_mid, acc_dig)] = {"message_id": acc_mid, "content_sha256": acc_dig, "from_ledger": True}
+            previous = prior_candidate(ledger_receipt)
+            if previous and (pairs or ledger_receipt.get("accepted_message_id")):
+                pairs.setdefault(previous, {"from_ledger": True})
             for c_item in ledger_receipt.get("conflicts") or []:
                 if isinstance(c_item, dict) and c_item.get("message_id") and c_item.get("content_sha256"):
                     pairs.setdefault((c_item["message_id"], c_item["content_sha256"]), c_item)
@@ -2206,6 +2215,8 @@ def _run_verify_receipt(
         can_export = (
             bool(args.search_json)
             and ledger is not None
+            and not ledger.get("cancel_requested")
+            and ledger.get("task_state") != "cancelled"
             and ok
             and len(errors) == 0
             and census_status == "clean"
@@ -2774,8 +2785,7 @@ def cmd_ledger_record_send(args: argparse.Namespace) -> None:
                     emit({"ok": False, "errors": [f"invalid round {cur_round} for mode=followup"]}, 2)
                 new_round = cur_round + 1
 
-        raw_ms = ev.get("internal_date_ms")
-        sent_internal_date_ms = raw_ms if (isinstance(raw_ms, int) and not isinstance(raw_ms, bool) and raw_ms >= 0) else None
+        sent_internal_date_ms = valid_epoch_ms(ev.get("internal_date_ms"))
         confirmed_at = utc_now_iso()
         if args.confirmed_at is not None:
             parsed_conf = parse_utc_iso(args.confirmed_at)
@@ -3143,6 +3153,8 @@ def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
 
         if ledger.get("task_state") != "active":
             reasons.append(f"task_state={ledger.get('task_state')}")
+        if ledger.get("cancel_requested"):
+            reasons.append("cancel_requested")
         if pt.get("state") != "idle":
             reasons.append(f"poller_transition_not_idle:{pt.get('state')}")
         if poller.get("listener_cleanup_state") != "active":
@@ -3157,6 +3169,8 @@ def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
             reasons.append("round_mismatch")
         if args.expected_request_id != ledger.get("current_request_id"):
             reasons.append("expected_request_id_mismatch")
+        if poller.get("poller_request_id") != args.expected_request_id or poller.get("poller_round") != args.round:
+            reasons.append("poller_request_mismatch")
         if args.poller_phase != poller.get("poller_phase"):
             reasons.append(f"poller_phase_mismatch:{args.poller_phase}!={poller.get('poller_phase')}")
 
@@ -3206,8 +3220,8 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
 
         # Another writer may have accepted a different receipt since verify-receipt released its read lock.
         current_pairs = {(m["message_id"], m["content_sha256"]) for m in current}
-        if existing.get("accepted_message_id"):
-            current_pairs.add((existing["accepted_message_id"], existing["accepted_digest"]))
+        if previous := prior_candidate(existing):
+            current_pairs.add(previous)
         if dedup == "conflict" or len(current_pairs) > 1:
             groups = historical_conflicts(ledger, msgs)
             if len(current_pairs) > 1 or existing.get("status") == "conflict":
@@ -3234,7 +3248,25 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         if existing.get("status") == "conflict" or ledger.get("has_conflict"):
             emit({"ok": False, "errors": ["hard conflict fence active; cannot overwrite conflict receipt"]}, 2)
 
+        if ledger.get("cancel_requested") or ledger.get("task_state") != "active":
+            emit({"ok": False, "errors": ["cannot record a poll after cancellation or closure"]}, 2)
+        if vr.get("ok") is not True or vr.get("errors") or vr.get("competing_candidates_observed"):
+            emit({"ok": False, "errors": ["failed census cannot be recorded as successful"]}, 2)
+        sole = vr.get("sole_receipt")
+        if current or sole is not None or dedup == "new":
+            if (dedup not in {"new", "duplicate_accepted"} or len(current) != 1
+                    or current[0] != sole or sole.get("admitted") is not True or sole.get("errors")):
+                emit({"ok": False, "errors": ["expected exactly one matching admitted_target and sole_receipt"]}, 2)
+
         has_invalid_candidate = any(isinstance(m, dict) and m.get("classification") == "invalid" for m in msgs)
+        sent_rec = ledger["sent_requests"][req_id]
+        if sent_rec.get("review_binding") and has_invalid_candidate and sole and not existing["accepted_message_id"]:
+            # Preserve competition across scans, but only a clean scan may pin the first proof.
+            existing["deferred_candidate"] = {k: sole[k] for k in ("message_id", "content_sha256")}
+            ledger["receipts"][req_id] = existing
+            atomic_write_json(ledger_real, ledger)
+            emit({"ok": True, "status": "deferred", "request_id": req_id, "receipt": existing}, 0)
+
         if dedup == "none" and not has_invalid_candidate and args.poll_id and RE_POLL_ID.fullmatch(args.poll_id):
             empty_polls = list(existing.get("seen_empty_poll_ids") or [])
             if args.poll_id not in empty_polls:
@@ -3242,12 +3274,10 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             existing["seen_empty_poll_ids"] = empty_polls
             existing["empty_poll_count"] = len(empty_polls)
 
-        sole = vr.get("sole_receipt")
         if dedup in {"new", "duplicate_accepted"} and isinstance(sole, dict):
             if existing["accepted_message_id"] is None:
-                raw_ms = sole.get("internal_date_ms")
-                recv_ms = raw_ms if (isinstance(raw_ms, int) and not isinstance(raw_ms, bool) and raw_ms >= 0) else None
-                sent_rec = (ledger.get("sent_requests") or {}).get(req_id) or {}
+                existing.pop("deferred_candidate", None)
+                recv_ms = valid_epoch_ms(sole.get("internal_date_ms"))
                 sent_ms = sent_rec.get("sent_internal_date_ms")
                 timing_anomaly = None
                 if (
@@ -3639,11 +3669,10 @@ def cmd_stats(args: argparse.Namespace) -> None:
     if not ledger_paths and not csv_paths:
         emit({"ok": False, "errors": ["stats requires at least one --ledger or --csv input"]}, 2)
 
-    # 1. Read ledgers under LOCK_SH | LOCK_NB and deduplicate by (task_slug, peer_agent_id, request_id)
-    seen_ledger_keys: set[tuple[str, str, str]] = set()
+    # Ledger identity uses the normalized mailbox, even when several peers share a role.
+    seen_ledger_keys: dict[tuple[str, str, str], str] = {}
     seen_pending_keys: set[tuple[str, str, str]] = set()
     ledger_dup_skipped = 0
-    unconfirmed_pending_sends = 0
     ledger_rows: list[dict[str, Any]] = []
 
     for lpath in ledger_paths:
@@ -3651,6 +3680,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
             ledger = require_ledger(ledger_real)
             slug = str(ledger.get("task_slug") or "")
             peer = str(ledger.get("peer_agent_id") or "")
+            mailbox = str(ledger.get("peer_email") or peer).strip().lower()
             task_state = str(ledger.get("task_state") or "active")
             sent_reqs = ledger.get("sent_requests") or {}
             receipts = ledger.get("receipts") or {}
@@ -3661,20 +3691,14 @@ def cmd_stats(args: argparse.Namespace) -> None:
                 and isinstance(pending.get("request_id"), str)
                 and pending["request_id"] not in (sent_reqs if isinstance(sent_reqs, dict) else {})
             ):
-                pkey = (slug, peer, pending["request_id"])
-                if pkey not in seen_pending_keys:
-                    seen_pending_keys.add(pkey)
-                    unconfirmed_pending_sends += 1
+                pkey = (slug, mailbox, pending["request_id"])
+                seen_pending_keys.add(pkey)
             if not isinstance(sent_reqs, dict):
                 continue
             for req_id, srec in sent_reqs.items():
                 if not isinstance(srec, dict) or srec.get("sent_label_verified") is not True:
                     continue
-                dedup_key = (slug, peer, req_id)
-                if dedup_key in seen_ledger_keys:
-                    ledger_dup_skipped += 1
-                    continue
-                seen_ledger_keys.add(dedup_key)
+                dedup_key = (slug, mailbox, req_id)
 
                 hdrs = srec.get("headers") or {}
                 reply_policy = str(hdrs.get("reply_policy") or "reply-once")
@@ -3686,6 +3710,13 @@ def cmd_stats(args: argparse.Namespace) -> None:
                 req_reviewers = rb["required_reviewers"] if rb else None
 
                 rrec = receipts.get(req_id) if isinstance(receipts, dict) else None
+                observation = canonical_json_sha256([peer, srec, rrec, task_state == "cancelled", group_id])
+                if dedup_key in seen_ledger_keys:
+                    if seen_ledger_keys[dedup_key] != observation:
+                        emit({"ok": False, "errors": ["inconsistent ledger snapshots for the same request"]}, 2)
+                    ledger_dup_skipped += 1
+                    continue
+                seen_ledger_keys[dedup_key] = observation
                 has_conflict = isinstance(rrec, dict) and rrec.get("status") == "conflict"
                 accepted = isinstance(rrec, dict) and bool(rrec.get("accepted_message_id")) and not has_conflict
                 if reply_policy == "no-reply":
@@ -3700,12 +3731,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     status = "incomplete"
 
                 verdict = rrec.get("review_verdict") if (accepted and isinstance(rrec, dict)) else None
-                sent_ms = srec.get("sent_internal_date_ms")
-                if isinstance(sent_ms, bool) or not isinstance(sent_ms, int) or sent_ms < 0:
-                    sent_ms = None
-                recv_ms = rrec.get("received_internal_date_ms") if isinstance(rrec, dict) else None
-                if isinstance(recv_ms, bool) or not isinstance(recv_ms, int) or recv_ms < 0:
-                    recv_ms = None
+                sent_ms = valid_epoch_ms(srec.get("sent_internal_date_ms"))
+                recv_ms = valid_epoch_ms(rrec.get("received_internal_date_ms")) if isinstance(rrec, dict) else None
 
                 arrival_sec: float | None = None
                 timing_anomaly: str | None = None
@@ -3733,7 +3760,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         "business_round": b_round,
                         "required_reviewers": req_reviewers,
                         "binding": rb,
-                        "lane": (slug, ledger.get("peer_email")),
+                        "lane": (slug, mailbox),
                         "peer": peer,
                         "transport_round": t_round,
                         "reply_policy": reply_policy,
@@ -3829,7 +3856,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
     ledger_summary = {
         "input_ledgers": len(ledger_paths),
         "duplicate_observations_skipped": ledger_dup_skipped,
-        "unconfirmed_pending_sends": unconfirmed_pending_sends,
+        "unconfirmed_pending_sends": len(seen_pending_keys.difference(seen_ledger_keys)),
         "overall": _summarize_bucket(ledger_rows),
         "bound_business_rounds": len(group_round_summaries),
         "unbound_lanes": unbound_lanes,

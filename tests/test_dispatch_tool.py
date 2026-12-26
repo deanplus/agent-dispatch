@@ -925,6 +925,16 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(rc, 0, tick_cur)
         self.assertTrue(tick_cur["valid_tick"])
 
+        cancel = self.write_json("cancelling.json", json.loads(Path(ledger).read_text()))
+        self.assertEqual(self.run_cli("ledger", "begin-cancel", "--ledger", cancel)[0], 0)
+        rc, tick = self.run_cli(
+            "ledger", "check-tick", "--ledger", cancel, "--owner-conversation-id", CONV_ID,
+            "--poller-task-id", "task-stage-b-1", "--generation", "1", "--round", "1",
+            "--expected-request-id", REQ1, "--poller-phase", "recurring_cron",
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("cancel_requested", tick["reasons"])
+
         # early_approved_stop MUST fail if accepted receipt not yet persisted!
         rc, out = self.run_cli(
             "ledger", "begin-poller-transition", "--ledger", ledger, "--state", "pending_kill", "--purpose", "early_approved_stop"
@@ -2491,6 +2501,57 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(vr1["ledger_binding"]["generation"], 0)
         self.assertIsNone(vr1["ledger_binding"]["poller_task_id"])
         vr1_p = self.write_json("vr1.json", vr1)
+        # A poll racing cancellation must never accept late mail or inflate accepted_count.
+        cancelled = self.write_json("cancelled.json", json.loads(Path(ledger).read_text()))
+        for operation in ("begin-cancel", "finalize-cancel"):
+            self.assertEqual(self.run_cli("ledger", operation, "--ledger", cancelled)[0], 0)
+            before = Path(cancelled).read_bytes()
+            rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", cancelled, "--verify-receipt-json", vr1_p)
+            self.assertEqual(rc, 2)
+            self.assertEqual(Path(cancelled).read_bytes(), before)
+        cancelled_body = self.root / "cancelled.txt"
+        rc, _ = self.run_cli(
+            "verify-receipt", "--ledger", cancelled, "--peer-email", PEER_EMAIL, "--search-json", s_r1,
+            "--search-max", "50", "--gmail-json", m_r1_p, "--out-accepted-body", str(cancelled_body),
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(cancelled_body.exists())
+        _, stats = self.run_cli("stats", "--ledger", cancelled)
+        self.assertEqual(stats["ledgers"]["overall"]["status_breakdown"], {"cancelled": 1})
+
+        # A bad candidate in a formal review must not poison the first clean proof.
+        bad = make_receipt_gmail_json("bad", r_subj, "malformed")
+        rc, mixed = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", self.write_json("mix_s.json", [{"id": "rcpt_r1"}, {"id": "bad"}]),
+            "--search-max", "50", "--gmail-json", m_r1_p, "--gmail-json", self.write_json("bad.json", bad),
+        )
+        self.assertEqual(rc, 0)
+        rc, held = self.run_cli("ledger", "record-receipt", "--ledger", ledger,
+                                "--verify-receipt-json", self.write_json("mix_vr.json", mixed))
+        self.assertEqual(rc, 0, held)
+        self.assertEqual(held["status"], "deferred")
+        self.assertIsNone(held["receipt"]["accepted_message_id"])
+        self.assertNotIn("acceptance_proof", held["receipt"])
+        # A different later reply still competes with the deferred candidate.
+        fork = self.write_json("deferred.json", json.loads(Path(ledger).read_text()))
+        other = make_receipt_gmail_json("other", r_subj, make_receipt_body(in_reply_to=REQ1))
+        rc, competing = self.run_cli(
+            "verify-receipt", "--ledger", fork, "--peer-email", PEER_EMAIL,
+            "--search-json", self.write_json("other_s.json", [{"id": "other"}]),
+            "--search-max", "50", "--gmail-json", self.write_json("other.json", other),
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(competing["dedup_status"], "conflict")
+        rc, result = self.run_cli("ledger", "record-receipt", "--ledger", fork,
+                                  "--verify-receipt-json", self.write_json("other_vr.json", competing))
+        self.assertTrue(result["has_conflict"])
+        rc, clean = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_r1, "--search-max", "50", "--gmail-json", m_r1_p,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(clean, vr1)
         rc, rr1 = self.run_cli(
             "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
             "--observed-at", "2026-12-25T16:05:00Z",
