@@ -2169,6 +2169,9 @@ class DispatchToolTests(unittest.TestCase):
 
         # Negative Review-Binding-v1 cases
         bad_bindings = [
+            good_prop_binding.replace("2026", "２０２６"),
+            good_impl_binding.replace("phase=impl", "phase=batch1２"),
+            good_prop_binding.replace("round=1", "round=" + "1" * 5000),
             # Extra whitespace / tab
             f"Review-Binding-v1  review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
             f"Review-Binding-v1\treview_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
@@ -2321,6 +2324,16 @@ class DispatchToolTests(unittest.TestCase):
         self.assertFalse(out_mixed.exists(), "invalid candidate in batch must suppress --out-accepted-body")
 
         s_ok = self.write_json("s_ok.json", [{"id": "rcpt_ok", "threadId": "rcpt_ok"}])
+        alternate = make_sent_gmail_json("another_sent", f"[DISPATCH][{TASK_SLUG}] Round 1 review",
+                                         make_request_body(prose="Different target"))
+        rc, mismatch = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_ok, "--search-max", "50", "--gmail-json", m_valid_p,
+            "--original-sent-json", self.write_json("alternate.json", alternate),
+            "--out-accepted-body", str(out_file),
+        )
+        self.assertEqual(rc, 2, mismatch)
+        self.assertFalse(out_file.exists())
         out_ok = self.root / "accepted_ok.txt"
         rc, vr_ok = self.run_cli(
             "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
@@ -2417,6 +2430,28 @@ class DispatchToolTests(unittest.TestCase):
             "--expected-reply-policy", "reply-once", "--expected-body-sha256", sha1,
         )
         self.assertEqual(rc, 0, vs1)
+        for name in ("Cc", "Bcc"):
+            copy = make_sent_gmail_json("sent_copy", subj, body1)
+            copy["payload"]["headers"].append({"name": name, "value": "other@example.com"})
+            rc, evidence = self.run_cli(
+                "verify-sent", "--gmail-json", self.write_json("sent_copy.json", copy),
+                "--expected-from-email", OWNER_EMAIL, "--expected-to-email", PEER_EMAIL,
+                "--expected-subject", subj, "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+                "--expected-from", "antigravity", "--expected-to", "dot", "--expected-mode", "new",
+                "--expected-reply-policy", "reply-once",
+            )
+            self.assertFalse(evidence["single_recipient_verified"], name)
+            self.assertEqual(rc, 2)
+        missing = dict(vs1)
+        del missing["single_recipient_verified"]
+        rc, _ = self.run_cli("ledger", "record-send", "--ledger", ledger,
+                             "--verify-sent-json", self.write_json("missing.json", missing))
+        self.assertEqual(rc, 2)
+        no_sha = json.loads(Path(ledger).read_text())
+        del no_sha["pending_send"]["expected_body_sha256"]
+        rc, _ = self.run_cli("ledger", "record-send", "--ledger", self.write_json("no_sha.json", no_sha),
+                             "--verify-sent-json", self.write_json("vs1.json", vs1))
+        self.assertEqual(rc, 2)
         rc, _ = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json("vs1.json", vs1))
         self.assertEqual(rc, 0)
 
@@ -2464,6 +2499,9 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(rr1["receipt"]["timing_anomaly"], "negative_arrival_delta")
         self.assertEqual(rr1["receipt"]["acceptance_proof"]["recorded_generation"], 0)
 
+        self.assertNotEqual(rr1["receipt"]["accepted_at_utc"], rr1["receipt"]["first_observed_at_utc"])
+        self.assertEqual(rr1["receipt"]["accepted_at_utc"], rr1["receipt"]["acceptance_proof"]["accepted_at_utc"])
+
         # accepted-receipt succeeds at generation=0
         rc, ar1 = self.run_cli(
             "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
@@ -2492,6 +2530,7 @@ class DispatchToolTests(unittest.TestCase):
         rc, _ = self.run_cli(
             "ledger", "begin-send", "--ledger", ledger, "--request-id", REQ2, "--mode", "followup",
             "--reply-policy", "reply-once", "--expected-body-sha256", sha2,
+            "--initiated-at", "0001-01-01T00:00:00+01:00",
         )
         self.assertEqual(rc, 0)
         s2_msg = make_sent_gmail_json("sent_r2", subj, body2)
@@ -2520,6 +2559,29 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(rc, 0, ar1_hist)
         self.assertEqual(ar1_hist["recorded_generation"], 0)
         self.assertEqual(ar1_hist["transport_round"], 1)
+
+        # An accepted R1 must not remain usable after a conflicting late R1 in R2's census.
+        fork = self.write_json("late.json", json.loads(Path(ledger).read_text()))
+        late = make_receipt_gmail_json("late_r1", r_subj, make_receipt_body(
+            in_reply_to=REQ1, verdict_line="review_verdict: changes_requested"))
+        for limit, status in (("2", "uncertain"), ("50", "conflict")):
+            rc, scan = self.run_cli(
+                "verify-receipt", "--ledger", fork, "--peer-email", PEER_EMAIL,
+                "--search-json", self.write_json("late_search.json", [{"id": "rcpt_r1"}, {"id": "late_r1"}]),
+                "--search-max", limit, "--gmail-json", self.write_json("late_get.json", late),
+            )
+            self.assertEqual(scan["dedup_status"], status)
+            rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", fork,
+                                 "--verify-receipt-json", self.write_json("late_scan.json", scan))
+            self.assertEqual(rc, 2 if status == "uncertain" else 0)
+            rc, _ = self.run_cli("accepted-receipt", "--ledger", fork, "--verify-receipt-json", vr1_p,
+                                 "--body-file", str(out_r1), "--expected-reviewer", "dot",
+                                 "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1)
+            self.assertEqual(rc, 0 if status == "uncertain" else 2)
+        state = json.loads(Path(fork).read_text())
+        self.assertEqual(state["receipts"][REQ1]["status"], "conflict")
+        self.assertEqual(state["receipts"][REQ1]["conflicts"][0]["message_id"], "late_r1")
+        self.assertNotIn(REQ2, state["receipts"])
 
         # Round 2 accepted -> early stop (stage_a_skipped_approved) -> closure -> accepted-receipt STILL valid!
         rcpt2_body = make_receipt_body(in_reply_to=REQ2, request_id="r2_rcpt_1", verdict_line="review_verdict: approved")

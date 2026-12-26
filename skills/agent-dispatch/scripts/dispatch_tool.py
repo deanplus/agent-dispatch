@@ -71,13 +71,12 @@ RE_NONCE_SUFFIX = re.compile(r"_[0-9a-f]{6}$")
 RE_AGENT_ID = re.compile(r"^[a-z0-9_]{1,32}$")
 RE_VERDICT_LINE = re.compile(r"^review_verdict: (approved|changes_requested)$")
 RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-RE_REVIEW_ID = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9_-]{0,63}-[a-f0-9]{4}$")
-RE_PHASE = re.compile(r"^(?:proposal|impl|final|batch[1-9]\d*(?:-final)?|combined-final)$")
-RE_POS_INT_NO_ZERO = re.compile(r"^[1-9]\d*$")
+RE_REVIEW_ID = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9_-]{0,63}-[a-f0-9]{4}$")
+RE_PHASE = re.compile(r"^(?:proposal|impl|final|batch[1-9][0-9]*(?:-final)?|combined-final)$")
 RE_GIT_TARGET = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
 RE_GROUP_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 RE_POLL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-RE_INTERNAL_DATE_MS = re.compile(r"^\d{1,16}$")
+RE_INTERNAL_DATE_MS = re.compile(r"^[0-9]{1,16}$")
 RE_B64URL = re.compile(r"^[A-Za-z0-9_-]*={0,2}$")
 RE_ABS_HOME = re.compile(r"(?<![A-Za-z0-9_])(/Users/[^/\s]+/|/home/[^/\s]+/|[A-Za-z]:\\Users\\[^\\\s]+\\)")
 RE_DUP_CTRL_HDR = re.compile(
@@ -133,11 +132,11 @@ def parse_utc_iso(value: Any) -> str | None:
         raw_dt = raw
     try:
         dt = datetime.fromisoformat(raw_dt)
-    except ValueError:
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return None
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_internal_date_ms(msg: dict[str, Any]) -> int | None:
@@ -255,6 +254,8 @@ def check_safe_existing_file(path: Path, *, require_0600: bool = False) -> os.st
         raise UnsafePathError(f"file owner mismatch on {path}: uid={st.st_uid} != {uid}")
     if st.st_nlink != 1:
         raise UnsafePathError(f"file must have nlink == 1: {path} (nlink={st.st_nlink})")
+    if st.st_mode & 0o022:
+        raise UnsafePathError(f"file must not be group/other writable: {path}")
     if require_0600 and (st.st_mode & 0o7777) != 0o600:
         raise UnsafePathError(f"file {path} must be mode 0600, got {oct(st.st_mode & 0o7777)}")
     return st
@@ -283,6 +284,7 @@ def read_safe_bytes(path: str | Path, *, require_0600: bool = False, max_bytes: 
             not stat.S_ISREG(st.st_mode)
             or st.st_uid != os.getuid()
             or st.st_nlink != 1
+            or st.st_mode & 0o022
             or st.st_dev != before.st_dev
             or st.st_ino != before.st_ino
         ):
@@ -992,8 +994,8 @@ def parse_review_binding_line(
         return None, errs
 
     round_raw = raw_map["round"]
-    if not RE_POS_INT_NO_ZERO.fullmatch(round_raw):
-        return None, [f"Review-Binding-v1 round must be a positive integer without leading zeros: {round_raw!r}"]
+    if not re.fullmatch(r"[1-9]", round_raw):
+        return None, [f"Review-Binding-v1 round must be a single positive digit: {round_raw!r}"]
     round_int = int(round_raw)
 
     revs_raw = raw_map["required_reviewers"]
@@ -1372,7 +1374,13 @@ def verify_sent_message_obj(
 
     from_email = from_addrs[0] if from_addrs else None
     to_email = to_addrs[0] if to_addrs else None
-    single_recipient_verified = (len(to_addrs) == 1) and (len(to_errs) == 0)
+    has_copies = any(
+        isinstance(h, dict) and str(h.get("name", "")).lower() in {"cc", "bcc"}
+        and str(h.get("value", "")).strip() for h in headers_list
+    )
+    single_recipient_verified = len(to_addrs) == 1 and not to_errs and not has_copies
+    if has_copies and not allow_multi_to:
+        errors.append("single recipient required, found Cc/Bcc")
     if expected_from_email and from_email and from_email != expected_from_email.lower():
         errors.append(f"From mismatch: {from_email!r} != {expected_from_email.lower()!r}")
     if expected_to_email:
@@ -1673,6 +1681,24 @@ def cmd_verify_receipt(args: argparse.Namespace) -> None:
         _run_verify_receipt(args, peer_email, peer_domain, local_agent_id, None)
 
 
+def historical_conflicts(ledger: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Compare only within each historical request, never promote late mail to acceptance."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in messages:
+        if item.get("classification") == "historical_other_round":
+            rid = item["headers"]["in_reply_to"]
+            groups.setdefault(rid, []).append(item)
+    conflicts = {}
+    for rid, items in groups.items():
+        prior = (ledger.get("receipts") or {}).get(rid) or {}
+        pairs = {(m["message_id"], m["content_sha256"]) for m in items}
+        if prior.get("accepted_message_id") and prior.get("accepted_digest"):
+            pairs.add((prior["accepted_message_id"], prior["accepted_digest"]))
+        if len(pairs) > 1:
+            conflicts[rid] = items
+    return conflicts
+
+
 def _run_verify_receipt(
     args: argparse.Namespace,
     peer_email: str,
@@ -1701,7 +1727,16 @@ def _run_verify_receipt(
             evidence_errors.extend([f"original_sent_json invalid: {e}" for e in orig_check["errors"]])
         else:
             req_id = orig_check["headers"]["request_id"]
-            orig_evidence_map[req_id] = orig_check
+            if ledger is None:
+                orig_evidence_map[req_id] = orig_check
+            else:
+                # Supplemental SENT evidence must never override the ledger's request.
+                sent = ledger.get("sent_requests")
+                prior = sent.get(req_id) if isinstance(sent, dict) else None
+                if not isinstance(prior, dict) or any(
+                    prior.get(k) != orig_check[k] for k in ("message_id", "content_sha256", "headers", "subject")
+                ):
+                    evidence_errors.append("original_sent_json does not match ledger sent evidence")
             target_request_id = req_id
 
     if ledger is not None:
@@ -2013,7 +2048,8 @@ def _run_verify_receipt(
     has_existing_conflict = bool(
         isinstance(ledger_receipt, dict) and ledger_receipt.get("status") == "conflict"
     ) or bool(ledger and ledger.get("has_conflict"))
-    competing_candidates_observed = len(pairs) > 1
+    late_conflicts = historical_conflicts(ledger, evaluated) if ledger else {}
+    competing_candidates_observed = len(pairs) > 1 or bool(late_conflicts)
 
     # B2(c): Incomplete/uncertain census NEVER escalates to permanent conflict; report uncertain instead
     if census_status != "clean" and args.search_json:
@@ -2022,6 +2058,9 @@ def _run_verify_receipt(
             errors.append(
                 f"uncertain census observed multiple candidates for {target_request_id!r} (not marking permanent conflict): {sorted(pairs.keys())}"
             )
+    elif late_conflicts:
+        dedup_status = "conflict"
+        errors.append(f"competing historical receipts for {sorted(late_conflicts)}")
     elif competing_candidates_observed or has_existing_conflict:
         dedup_status = "conflict"
         errors.append(f"competing receipts detected for {target_request_id!r}: {sorted(pairs.keys())}")
@@ -2741,7 +2780,9 @@ def cmd_ledger_record_send(args: argparse.Namespace) -> None:
 
         rb = ev.get("review_binding")
         group_id = pending_group_id or (rb["review_id"] if isinstance(rb, dict) else None) or ledger.get("group_id")
-        single_recipient_verified = bool(ev.get("single_recipient_verified", True))
+        single_recipient_verified = ev.get("single_recipient_verified") is True
+        if rb is not None and not (expected_sha_verified and single_recipient_verified):
+            emit({"ok": False, "errors": ["Review-Binding-v1 requires pending body digest and verified single recipient"]}, 2)
 
         sent_entry: dict[str, Any] = {
             "round": new_round,
@@ -3133,7 +3174,8 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         req_id = ledger["current_request_id"]
         dedup = vr.get("dedup_status")
         poller = ledger.get("poller") or {}
-        observed_at = utc_now_iso()
+        accepted_at = utc_now_iso()
+        observed_at = accepted_at
         if args.observed_at is not None:
             parsed_obs = parse_utc_iso(args.observed_at)
             if parsed_obs is not None:
@@ -3159,19 +3201,25 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         existing["seen_message_ids"] = sorted(seen)
 
         if dedup == "conflict":
-            conflicts = list(existing.get("conflicts") or [])
-            c_keys = {(c.get("message_id"), c.get("content_sha256")) for c in conflicts if isinstance(c, dict)}
-            for m in vr.get("messages") or []:
-                if isinstance(m, dict) and m.get("classification") == "admitted_target":
-                    key = (m.get("message_id"), m.get("content_sha256"))
-                    if key not in c_keys:
-                        conflicts.append({"message_id": key[0], "content_sha256": key[1], "source_trust": m.get("source_trust")})
-                        c_keys.add(key)
-            existing["conflicts"] = conflicts
-            existing["status"] = "conflict"
-            existing["early_poller_stop_eligible"] = False
+            groups = historical_conflicts(ledger, vr.get("messages") or [])
+            current = [m for m in vr.get("messages") or [] if m.get("classification") == "admitted_target"]
+            current_pairs = {(m["message_id"], m["content_sha256"]) for m in current}
+            if existing.get("accepted_message_id"):
+                current_pairs.add((existing["accepted_message_id"], existing["accepted_digest"]))
+            if len(current_pairs) > 1 or existing.get("status") == "conflict":
+                groups[req_id] = current
+            for rid, items in groups.items():
+                entry = existing if rid == req_id else ledger["receipts"].setdefault(rid, {})
+                conflicts = entry.setdefault("conflicts", [])
+                known = {(m["message_id"], m["content_sha256"]) for m in conflicts}
+                for m in items:
+                    key = (m["message_id"], m["content_sha256"])
+                    if key not in known:
+                        conflicts.append({k: m[k] for k in ("message_id", "content_sha256", "source_trust")})
+                        known.add(key)
+                entry["status"] = "conflict"
+                entry["early_poller_stop_eligible"] = False
             ledger["has_conflict"] = True
-            ledger["receipts"][req_id] = existing
             atomic_write_json(ledger_real, ledger)
             emit({"ok": True, "status": "conflict", "has_conflict": True}, 0)
 
@@ -3211,7 +3259,7 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
                 existing["early_poller_stop_eligible"] = bool(vr.get("early_poller_stop_eligible"))
                 existing["status"] = "awaiting_user"
                 existing["first_observed_at_utc"] = observed_at
-                existing["accepted_at_utc"] = observed_at
+                existing["accepted_at_utc"] = accepted_at
                 existing["received_internal_date_ms"] = recv_ms
                 if timing_anomaly is not None:
                     existing["timing_anomaly"] = timing_anomaly
@@ -3228,7 +3276,7 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
                     "transport_auth_passed": bool(sole.get("transport_auth_passed")),
                     "received_internal_date_ms": recv_ms,
                     "first_observed_at_utc": observed_at,
-                    "accepted_at_utc": observed_at,
+                    "accepted_at_utc": accepted_at,
                 }
             elif (
                 existing["accepted_message_id"] != sole["message_id"]
