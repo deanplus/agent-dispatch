@@ -592,6 +592,65 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         for forbidden in (PEER_EMAIL, GROK_EMAIL, OWNER_EMAIL, "Inspect target"):
             self.assertNotIn(forbidden, csv_text)
 
+    def test_stats_respects_live_ledger_fences_and_unique_receipts(self) -> None:
+        # These are real CLI writes, including a cancellation before teardown.
+        root = self.root / "fences"
+        root.mkdir(mode=0o700)
+        paths = []
+        for peer, email in (("dot", PEER_EMAIL), ("grok", GROK_EMAIL)):
+            lane = self.dispatch_one_lane(
+                ledger_root=root, slug="approval", peer_agent=peer, peer_email=email,
+                req_id=peer + "_101010", mode="new", review_id="2026-12-26-fences-aabb",
+                phase="proposal", round_num=1, target=self.c1, proposal_sha="a" * 64,
+                required_reviewers=["dot", "grok"], sent_msg_id="sent_" + peer,
+                sent_ms=1766678402000, rcpt_msg_id="reply_" + peer, rcpt_ms=1766678425000,
+                verdict_line="review_verdict: approved",
+            )
+            paths.append(lane["ledger"])
+        dot, grok = paths
+
+        def summary(path):
+            rc, result = self.run_dispatch("stats", "--ledger", path, "--ledger", grok)
+            self.assertEqual(rc, 0, result)
+            return result["ledgers"]["group_rounds"][0]
+
+        self.assertTrue(summary(dot)["quorum_complete"])
+        original = json.loads(Path(dot).read_text())
+        copies = []
+        for path in paths:
+            snapshot = json.loads(Path(path).read_text())
+            receipt = snapshot["receipts"][snapshot["current_request_id"]]
+            receipt["completed_polls"] = {"shared": {"rejected": 0, "duplicate": False, "conflict": False}}
+            copies.extend(["--ledger", self.write_json("shared_" + snapshot["peer_agent_id"], snapshot)])
+        rc, stats = self.run_dispatch("stats", *copies)
+        self.assertEqual(rc, 0, stats)
+        counts = stats["ledgers"]["overall"]["logged_polls"]
+        self.assertEqual((counts["distinct_searches"], counts["request_observations"]), (1, 2))
+
+        replacement = dict(original, group_id="local_batch", pending_send={
+            "request_id": "retry_020202", "next_round_sent_state": "awaiting_confirmation",
+            "reply_policy": "reply-once",
+        })
+        self.assertFalse(summary(self.write_json("replacement.json", replacement))["quorum_complete"])
+        rc, _ = self.run_dispatch("ledger", "begin-cancel", "--ledger", dot,
+                                  "--owner-conversation-id", CONV_ID)
+        self.assertEqual(rc, 0)
+        conflict = self.write_json("fenced.json", dict(original, has_conflict=True))
+        for path, reason in ((dot, "latest_cancelled:dot"), (conflict, "ledger_conflict:dot")):
+            with self.subTest(reason):
+                group = summary(path)
+                self.assertFalse(group["quorum_complete"])
+                self.assertEqual(group["per_send_accepted"], 2)
+                self.assertEqual(group["required_lanes_latest_accepted"], 1)
+                self.assertIn(reason, group["unresolved_reasons"])
+                self.assertIsNone(group["parallel_completion_seconds"])
+
+        # The same owner/provider receipt cannot credit two distinct sends.
+        original["receipts"]["dot_101010"]["accepted_message_id"] = "reply_grok"
+        reused = summary(self.write_json("reused.json", original))
+        self.assertEqual(reused["per_send_accepted"], 0)
+        self.assertFalse(reused["quorum_complete"])
+
     def test_stats_v2_fixture_counterexamples_cutoff_and_segments(self) -> None:
         """Verify approved metrics v2 R2 rules: cutoff snapshots, per-send vs latest-lane,
         duplicate request_id ambiguity, pending replacement, multi-lane ambiguity,
@@ -961,6 +1020,13 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             self.assertEqual(summary["unconfirmed_pending_sends"], 3 - count)
             self.assertIsNone(summary["overall"]["total_empty_polls"])
             self.assertFalse(summary["group_rounds"][0]["quorum_complete"])
+
+        # A cutoff must not hide inconsistent observations of the same immutable send.
+        other_view = json.loads(Path(path).read_text())
+        other_view["sent_requests"]["a2_000002"]["send_confirmed_at_utc"] = iso_at(24)
+        rc, result = self.run_dispatch("stats", "--ledger", path, "--ledger",
+                                      self.write_json("early.json", other_view), "--cutoff-utc", iso_at(25))
+        self.assertEqual(rc, 2, result)
 
         # Cross-task reuse is still ambiguous, including receipt-derived timing.
         other = json.loads(Path(l_dup2).read_text())

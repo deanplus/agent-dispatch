@@ -394,7 +394,13 @@ class DispatchToolTests(unittest.TestCase):
             for item in [data["sole_receipt"], *data["messages"]]:
                 item.update(source_trust=trust, transport_auth_passed=auth)
             mutate("record-receipt", "--verify-receipt-json", self.write_json("upgrade.json", data), expected=2)
-        self.assertTrue(mutate("record-receipt", "--verify-receipt-json", clean)["newly_accepted"])
+        recorded = mutate("record-receipt", "--verify-receipt-json", clean, "--poll-id", "hit")
+        self.assertTrue(recorded["newly_accepted"])
+        self.assertIsNone(recorded["receipt"]["first_observed_at_utc"])
+        self.assertEqual(recorded["receipt"]["empty_poll_count"], 0)
+        empty = mutate("record-receipt", "--verify-receipt-json", scan(), "--poll-id", "empty")
+        self.assertFalse(empty["newly_accepted"])
+        self.assertEqual(empty["receipt"]["empty_poll_count"], 1)
         mutate("begin-closure", "--notice-state", "skipped_by_user", "--closure-census-json", scan("first", closure=True))
         mutate("record-receipt", "--verify-receipt-json", clean, expected=2)
         late = scan("first", "second")
@@ -2552,10 +2558,15 @@ class DispatchToolTests(unittest.TestCase):
         rc, _ = self.run_cli("ledger", "record-send", "--ledger", self.write_json("no_sha.json", no_sha),
                              "--verify-sent-json", self.write_json("vs1.json", vs1))
         self.assertEqual(rc, 2)
-        rc, _ = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json("vs1.json", vs1))
+        rc, _ = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json",
+                             self.write_json("vs1.json", vs1), "--confirmed-at", "2026-12-25T16:00:22.500Z")
         self.assertEqual(rc, 0)
 
         # Clean empty poll with poll_id deduplication before receipt arrives
+        rc, before = self.run_cli("stats", "--ledger", ledger, "--cutoff-utc", "2026-12-25T16:00:22.499Z")
+        self.assertEqual(rc, 0, before)
+        self.assertEqual(before["ledgers"]["overall"]["sample_count"], 0)
+        self.assertEqual(before["ledgers"]["unconfirmed_pending_sends"], 1)
         s_empty = self.write_json("s_empty.json", [])
         rc, vr_empty = self.run_cli(
             "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
@@ -2629,8 +2640,10 @@ class DispatchToolTests(unittest.TestCase):
             "--search-max", "50", "--gmail-json", m_r1_p, "--gmail-json", self.write_json("bad.json", bad),
         )
         self.assertEqual(rc, 0)
+        mixed_path = self.write_json("mix_vr.json", mixed)
         rc, held = self.run_cli("ledger", "record-receipt", "--ledger", ledger,
-                                "--verify-receipt-json", self.write_json("mix_vr.json", mixed))
+                                "--verify-receipt-json", mixed_path,
+                                "--observed-at", "2026-12-25T16:05:00Z", "--poll-id", "mixed")
         self.assertEqual(rc, 0, held)
         self.assertFalse(held["newly_accepted"])
         self.assertEqual(held["status"], "deferred")
@@ -2657,7 +2670,7 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(clean, vr1)
         rc, rr1 = self.run_cli(
             "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
-            "--observed-at", "2026-12-25T16:05:00Z",
+            "--observed-at", "2026-12-25T16:06:00Z", "--poll-id", "match",
         )
         self.assertEqual(rc, 0, rr1)
         self.assertEqual(rr1["receipt"]["timing_anomaly"], "negative_arrival_delta")
@@ -2701,11 +2714,23 @@ class DispatchToolTests(unittest.TestCase):
         # Subsequent duplicate/empty poll does NOT overwrite first acceptance_proof or timestamps
         rc, _ = self.run_cli(
             "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
-            "--observed-at", "2026-12-25T16:10:00Z",
+            "--observed-at", "2026-12-25T16:10:00Z", "--poll-id", "again",
         )
         self.assertEqual(rc, 0)
         rc, sh = self.run_cli("ledger", "show", "--ledger", ledger)
         self.assertEqual(sh["ledger"]["receipts"][REQ1]["first_observed_at_utc"], "2026-12-25T16:05:00Z")
+        rc, stats = self.run_cli("stats", "--ledger", ledger)
+        self.assertEqual(rc, 0, stats)
+        totals = stats["ledgers"]["overall"]
+        self.assertEqual(totals["total_empty_polls"], 1)
+        self.assertEqual(totals["logged_polls"]["distinct_searches"], 4)
+        self.assertEqual(totals["logged_polls"]["rejected_candidates"], 1)
+        self.assertEqual(totals["logged_polls"]["duplicate_hits"], 1)
+        self.assertNotIn("poll_1", json.dumps(stats))
+        rc, stats = self.run_cli("stats", "--ledger", ledger, "--cutoff-utc", "2099-01-01T00:00:00Z")
+        self.assertEqual(rc, 0, stats)
+        self.assertIn("undated_completed_polls", stats["ledgers"]["cutoff_limitations"])
+        self.assertIsNone(stats["ledgers"]["overall"]["logged_polls"]["distinct_searches"])
 
         # 2. Switch to Round 2 (and mount poller -> generation=1); historical Round 1 accepted-receipt STILL succeeds!
         body2 = make_request_body(request_id=REQ2, mode="followup", prose=f"{r2_binding}\nCheck v2.")
@@ -2716,6 +2741,7 @@ class DispatchToolTests(unittest.TestCase):
             "--initiated-at", "0001-01-01T00:00:00+01:00",
         )
         self.assertEqual(rc, 0)
+        self.assertIsNone(json.loads(Path(ledger).read_text())["pending_send"]["initiated_at_utc"])
         s2_msg = make_sent_gmail_json("sent_r2", subj, body2)
         s2_msg["internalDate"] = "1766679000000"
         rc, vs2 = self.run_cli(

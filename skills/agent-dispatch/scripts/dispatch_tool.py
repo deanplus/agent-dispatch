@@ -138,7 +138,7 @@ def parse_utc_iso(value: Any) -> str | None:
         dt = datetime.fromisoformat(raw_dt)
         if dt.tzinfo is None:
             return None
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     except (ValueError, OverflowError):
         return None
 
@@ -2681,11 +2681,7 @@ def cmd_ledger_begin_send(args: argparse.Namespace) -> None:
         if args.group_id is not None and not RE_GROUP_ID.fullmatch(args.group_id):
             errs.append(f"invalid --group-id: {args.group_id!r}")
 
-        initiated_at = utc_now_iso()
-        if args.initiated_at is not None:
-            parsed_ts = parse_utc_iso(args.initiated_at)
-            if parsed_ts is not None:
-                initiated_at = parsed_ts
+        initiated_at = utc_now_iso() if args.initiated_at is None else parse_utc_iso(args.initiated_at)
 
         existing_pending = ledger.get("pending_send")
         if isinstance(existing_pending, dict) and existing_pending.get("next_round_sent_state") in {
@@ -2833,11 +2829,7 @@ def cmd_ledger_record_send(args: argparse.Namespace) -> None:
                 new_round = cur_round + 1
 
         sent_internal_date_ms = valid_epoch_ms(ev.get("internal_date_ms"))
-        confirmed_at = utc_now_iso()
-        if args.confirmed_at is not None:
-            parsed_conf = parse_utc_iso(args.confirmed_at)
-            if parsed_conf is not None:
-                confirmed_at = parsed_conf
+        confirmed_at = utc_now_iso() if args.confirmed_at is None else parse_utc_iso(args.confirmed_at)
 
         rb = ev.get("review_binding")
         group_id = pending_group_id or (rb["review_id"] if isinstance(rb, dict) else None) or ledger.get("group_id")
@@ -3229,6 +3221,29 @@ def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
         emit({"ok": True, "valid_tick": valid, "reasons": reasons}, 0 if valid else 2)
 
 
+def record_completed_poll(entry: dict[str, Any], poll_id: str | None, messages: list[dict[str, Any]],
+                          current: list[dict[str, Any]], *, conflict: bool) -> None:
+    """Track a complete census once per request. Never infer an empty search from missing logs."""
+    if not poll_id or not RE_POLL_ID.fullmatch(poll_id):
+        return
+    # Only fresh matches count here. Dedup can include a prior ledger acceptance.
+    rejected = sum(m.get("classification") == "invalid" for m in messages if isinstance(m, dict))
+    polls = entry.setdefault("completed_polls", {})
+    if poll_id in polls:
+        return
+    empty = not (current or rejected or conflict)
+    polls[poll_id] = {
+        "rejected": rejected,
+        "duplicate": bool(current and not conflict and entry.get("accepted_message_id")),
+        "conflict": conflict,
+    }
+    empty_polls = entry.setdefault("seen_empty_poll_ids", [])
+    entry.setdefault("empty_poll_count", len(empty_polls))
+    if empty and poll_id not in empty_polls:
+        empty_polls.append(poll_id)
+        entry["empty_poll_count"] += 1
+
+
 def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
         ledger = require_owned_ledger(ledger_real, args)
@@ -3246,11 +3261,6 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         dedup = vr.get("dedup_status")
         poller = ledger.get("poller") or {}
         accepted_at = utc_now_iso()
-        observed_at = accepted_at
-        if args.observed_at is not None:
-            parsed_obs = parse_utc_iso(args.observed_at)
-            if parsed_obs is not None:
-                observed_at = parsed_obs
 
         existing = ledger["receipts"].get(req_id) or {
             "accepted_message_id": None,
@@ -3276,6 +3286,9 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         if previous := prior_candidate(existing):
             current_pairs.add(previous)
         if dedup == "conflict" or len(current_pairs) > 1:
+            if args.poll_id and RE_POLL_ID.fullmatch(args.poll_id):
+                record_completed_poll(existing, args.poll_id, msgs, current, conflict=True)
+                ledger["receipts"][req_id] = existing
             groups = historical_conflicts(ledger, msgs)
             if len(current_pairs) > 1 or existing.get("status") == "conflict":
                 groups[req_id] = current
@@ -3324,21 +3337,23 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             if not all(valid_receipt_trust(ledger, item) for item in (sole, current[0])):
                 emit({"ok": False, "errors": ["receipt trust is inconsistent with ledger authorization or authentication"]}, 2)
 
+        # A ledger write is not evidence of when the candidate was first seen.
+        # A deferred match keeps its first observation even across later clean scans.
+        observed_at = parse_utc_iso(args.observed_at)
+        if existing.get("deferred_candidate"):
+            observed_at = existing.get("first_observed_at_utc")
+
         has_invalid_candidate = any(isinstance(m, dict) and m.get("classification") == "invalid" for m in msgs)
         sent_rec = ledger["sent_requests"][req_id]
+        record_completed_poll(existing, args.poll_id, msgs, current, conflict=False)
         if sent_rec.get("review_binding") and has_invalid_candidate and sole and not existing["accepted_message_id"]:
             # Preserve competition across scans, but only a clean scan may pin the first proof.
             existing["deferred_candidate"] = {k: sole[k] for k in ("message_id", "content_sha256")}
+            existing["first_observed_at_utc"] = observed_at
+            existing["received_internal_date_ms"] = valid_epoch_ms(sole.get("internal_date_ms"))
             ledger["receipts"][req_id] = existing
             atomic_write_json(ledger_real, ledger)
             emit({"ok": True, "status": "deferred", "newly_accepted": False, "request_id": req_id, "receipt": existing}, 0)
-
-        if dedup == "none" and not has_invalid_candidate and args.poll_id and RE_POLL_ID.fullmatch(args.poll_id):
-            empty_polls = list(existing.get("seen_empty_poll_ids") or [])
-            if args.poll_id not in empty_polls:
-                empty_polls.append(args.poll_id)
-            existing["seen_empty_poll_ids"] = empty_polls
-            existing["empty_poll_count"] = len(empty_polls)
 
         newly_accepted = False
         if dedup in {"new", "duplicate_accepted"} and isinstance(sole, dict):
@@ -3679,11 +3694,11 @@ ROUND_LIMITS = {
 
 
 def _iso_to_epoch_sec(ts: Any) -> float | None:
-    if parse_utc_iso(ts) is None:
+    normalized = parse_utc_iso(ts)
+    if normalized is None:
         return None
     try:
-        raw = ts.strip()
-        return datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw).timestamp()
+        return datetime.fromisoformat(normalized[:-1] + "+00:00").timestamp()
     except (ValueError, OverflowError):
         return None
 
@@ -3732,6 +3747,9 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if r["status"] == "accepted" and isinstance(r["arrival_seconds"], (int, float)) and r["timing_anomaly"] is None
     ]
     poll_counts = [r["empty_poll_count"] for r in reply_once_rows if isinstance(r["empty_poll_count"], int)]
+    logged = [r for r in reply_once_rows if r.get("completed_polls")]
+    searches = {(r["owner_mailbox"], pid) for r in logged for pid in r["completed_polls"]}
+    polls = [p for r in logged for p in r["completed_polls"].values()]
     status_breakdown: dict[str, int] = {}
     for r in reply_once_rows:
         st = str(r["status"])
@@ -3764,6 +3782,16 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "median_arrival_seconds": _safe_median(valid_arrivals),
         "accepted_median_arrival_seconds": _safe_median(accepted_arrivals),
         "total_empty_polls": sum(poll_counts) if poll_counts else None,
+        "empty_poll_known_count": len(poll_counts),
+        "logged_polls": {
+            "requests_with_logs": len(logged),
+            "requests_without_logs": denom - len(logged),
+            "distinct_searches": len(searches) if polls else None,
+            "request_observations": len(polls) if polls else None,
+            "rejected_candidates": sum(p["rejected"] for p in polls) if polls else None,
+            "duplicate_hits": sum(p["duplicate"] for p in polls) if polls else None,
+            "conflicting_polls": sum(p["conflict"] for p in polls) if polls else None,
+        },
         "segments": segments,
     }
 
@@ -3814,7 +3842,10 @@ def cmd_stats(args: argparse.Namespace) -> None:
             peer = str(ledger.get("peer_agent_id") or "")
             owner_mailbox = str(ledger.get("owner_email") or "").strip().lower()
             mailbox = str(ledger.get("peer_email") or peer).strip().lower()
-            task_state = str(ledger.get("task_state") or "active")
+            # Match accepted-receipt even before cancel teardown or when the
+            # competing receipt belongs to an earlier transport round.
+            cancelled = ledger.get("task_state") == "cancelled" or ledger.get("cancel_requested") is True
+            ledger_conflict = ledger.get("has_conflict") is True
             sent_reqs = ledger.get("sent_requests") or {}
             receipts = ledger.get("receipts") or {}
             pending = ledger.get("pending_send")
@@ -3846,8 +3877,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
                 hdrs = srec.get("headers") or {}
                 reply_policy = str(hdrs.get("reply_policy") or "reply-once")
                 t_round = srec.get("transport_round") if isinstance(srec.get("transport_round"), int) else srec.get("round")
-                rb = srec.get("review_binding") if isinstance(srec.get("review_binding"), dict) else None
-                if rb is not None and validate_review_binding_obj(rb):
+                rb = srec.get("review_binding")
+                if rb is not None and validate_review_binding_obj(rb, expected_recipient=peer):
                     emit({"ok": False, "errors": ["invalid ledger review binding"]}, 2)
                 group_id = rb["review_id"] if rb else (srec.get("group_id") or ledger.get("group_id"))
                 phase = rb["phase"] if rb else None
@@ -3865,12 +3896,33 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         or (t_round is not None and type(t_round) is not int)):
                     emit({"ok": False, "errors": ["invalid ledger export labels"]}, 2)
 
-                # Apply inclusive UTC cutoff when requested: freeze snapshot without mutating history.
+                # Reconcile the immutable send before filtering. Otherwise a
+                # conflicting confirmation just beyond the cutoff disappears.
+                raw_mid = srec.get("message_id")
+                if not owner_mailbox or not isinstance(raw_mid, str) or not raw_mid.strip():
+                    emit({"ok": False, "errors": ["missing confirmed send identity"]}, 2)
+                send_id = raw_mid.strip()
+                dedup_key = (owner_mailbox, send_id)
+                rrec = receipts.get(req_id) if isinstance(receipts, dict) else None
+                observation = canonical_json_sha256(
+                    [lane, peer, req_id, srec, rrec, cancelled, ledger_conflict, group_id]
+                )
+                if dedup_key in seen_ledger_keys:
+                    if seen_ledger_keys[dedup_key] != observation:
+                        emit({"ok": False, "errors": ["inconsistent ledger snapshots for the same request"]}, 2)
+                    ledger_dup_skipped += 1
+                    continue
+                seen_ledger_keys[dedup_key] = observation
+
                 if cutoff_epoch is not None:
                     if "send_confirmed_at_utc" not in srec:
                         cutoff_limitations.add("provider_time_only")
                     if confirmed is None or confirmed > cutoff_epoch:
-                        if reply_policy == "reply-once" and init_epoch is not None and init_epoch <= cutoff_epoch:
+                        if confirmed is None:
+                            cutoff_limitations.add("undated_confirmation")
+                        if reply_policy == "reply-once" and (init_epoch is None or init_epoch <= cutoff_epoch):
+                            if init_epoch is None:
+                                cutoff_limitations.add("undated_pending_intent")
                             pkey = (owner_mailbox, slug, mailbox, req_id)
                             seen_pending_keys.add(pkey)
                             if group_id and phase and isinstance(b_round, int):
@@ -3881,32 +3933,19 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     if sent_epoch is not None and sent_epoch > cutoff_epoch:
                         sent_epoch = sent_ms = None
 
-                raw_mid = srec.get("message_id")
-                if not owner_mailbox or not isinstance(raw_mid, str) or not raw_mid.strip():
-                    emit({"ok": False, "errors": ["missing confirmed send identity"]}, 2)
-                send_id = raw_mid.strip()
-                dedup_key = (owner_mailbox, send_id)
-
-                rrec = receipts.get(req_id) if isinstance(receipts, dict) else None
+                has_conflict = isinstance(rrec, dict) and rrec.get("status") == "conflict"
                 if cutoff_epoch is not None:
-                    if task_state == "cancelled":
+                    if cancelled:
                         cutoff_limitations.add("undated_cancellation")
-                    if isinstance(rrec, dict) and rrec.get("status") == "conflict":
+                    if ledger_conflict or has_conflict:
                         cutoff_limitations.add("undated_conflict")
                     if isinstance(rrec, dict) and "empty_poll_count" in rrec:
                         cutoff_limitations.add("undated_empty_polls")
-                observation = canonical_json_sha256([lane, peer, req_id, srec, rrec, task_state == "cancelled", group_id])
-                if dedup_key in seen_ledger_keys:
-                    if seen_ledger_keys[dedup_key] != observation:
-                        emit({"ok": False, "errors": ["inconsistent ledger snapshots for the same request"]}, 2)
-                    ledger_dup_skipped += 1
-                    continue
-                seen_ledger_keys[dedup_key] = observation
                 confirmed_request_keys.add((owner_mailbox, slug, mailbox, req_id))
 
-                has_conflict = isinstance(rrec, dict) and rrec.get("status") == "conflict"
                 raw_acc_epoch = _iso_to_epoch_sec(rrec.get("accepted_at_utc")) if isinstance(rrec, dict) else None
-                raw_accepted = isinstance(rrec, dict) and bool(rrec.get("accepted_message_id")) and not has_conflict
+                receipt_id = rrec.get("accepted_message_id") if isinstance(rrec, dict) else None
+                raw_accepted = isinstance(receipt_id, str) and bool(receipt_id.strip()) and not has_conflict
                 if cutoff_epoch is not None:
                     accepted = raw_accepted and (raw_acc_epoch is not None and raw_acc_epoch <= cutoff_epoch)
                 else:
@@ -3918,7 +3957,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     status = "conflict"
                 elif accepted:
                     status = "accepted"
-                elif task_state == "cancelled":
+                elif cancelled:
                     status = "cancelled"
                 else:
                     status = "incomplete"
@@ -3958,6 +3997,16 @@ def cmd_stats(args: argparse.Namespace) -> None:
                 )
 
                 missing_timing = reply_policy == "reply-once" and accepted and arrival_sec is None and timing_anomaly is None
+                polls = rrec.get("completed_polls") if isinstance(rrec, dict) else None
+                if polls is not None and (not isinstance(polls, dict) or any(
+                    not isinstance(p, dict) or type(p.get("rejected")) is not int or p["rejected"] < 0
+                    or type(p.get("duplicate")) is not bool or type(p.get("conflict")) is not bool
+                    for p in polls.values()
+                )):
+                    emit({"ok": False, "errors": ["invalid ledger poll counters"]}, 2)
+                if polls and cutoff_epoch is not None:
+                    cutoff_limitations.add("undated_completed_polls")
+                    polls = None
                 epc = rrec.get("empty_poll_count") if isinstance(rrec, dict) else None
                 if cutoff_epoch is not None or isinstance(epc, bool) or not isinstance(epc, int) or epc < 0:
                     epc = None
@@ -3968,7 +4017,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         "channel": "email",
                         "owner_mailbox": owner_mailbox,
                         "request_id": req_id,
-                        "message_id": send_id,
+                        "receipt_id": receipt_id.strip() if accepted else None,
                         "group_id": group_id,
                         "phase": phase,
                         "business_round": b_round,
@@ -3979,7 +4028,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         "transport_round": t_round,
                         "reply_policy": reply_policy,
                         "status": status,
-                        "ledger_cancelled": task_state == "cancelled",
+                        "ledger_cancelled": cancelled,
+                        "ledger_conflict": ledger_conflict,
                         "verdict": verdict,
                         "initiation_to_sent_seconds": init_to_sent,
                         "initiation_to_sent_anomaly": init_to_sent_anom,
@@ -3991,25 +4041,32 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         "observation_to_acceptance_anomaly": obs_to_acc_anom,
                         "missing_timing": missing_timing,
                         "empty_poll_count": epc,
+                        "completed_polls": polls,
                         "init_epoch": init_epoch,
                         "acc_epoch": acc_epoch,
                     }
                 )
 
-    # Lane metadata cannot prove a unique reply for a reused request ID.
-    by_req_identity: dict[str, list[dict[str, Any]]] = {}
+    # Neither a reused request ID nor a single provider receipt claimed by
+    # different sends establishes a one-to-one match.
+    by_identity: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for row in ledger_rows:
         if row["reply_policy"] == "reply-once":
-            by_req_identity.setdefault(row["request_id"], []).append(row)
-    for dup_group in by_req_identity.values():
+            by_identity.setdefault(("request", row["request_id"]), []).append(row)
+            if row["receipt_id"]:
+                key = ("receipt", row["owner_mailbox"], row["receipt_id"])
+                by_identity.setdefault(key, []).append(row)
+    for dup_group in by_identity.values():
         if len(dup_group) > 1:
             for row in dup_group:
                 row["status"] = "ambiguous"
+                row["missing_timing"] = False
                 row["verdict"] = None
                 row["acc_epoch"] = None
                 row["arrival_seconds"] = row["timing_anomaly"] = None
                 row["inbox_to_observation_seconds"] = row["inbox_to_observation_anomaly"] = None
                 row["empty_poll_count"] = None
+                row["completed_polls"] = None
                 row["observation_to_acceptance_seconds"] = None
                 row["observation_to_acceptance_anomaly"] = None
 
@@ -4035,12 +4092,19 @@ def cmd_stats(args: argparse.Namespace) -> None:
             continue
         if binding_key is None:
             candidates = [r for r in ledger_rows if r["binding"] and r["peer"] == peer
-                          and r["reply_policy"] == "reply-once"
-                          and (r["group_id"] == gid if gid else r["lane"] == key[:3])]
+                          and r["reply_policy"] == "reply-once"]
             same_lane = [r for r in candidates if r["lane"] == key[:3]]
+            by_group = [r for r in candidates if gid and r["group_id"] == gid]
+            # A caller-supplied group label can differ from the bound review ID.
+            # It cannot clear an unreconciled replacement on the current lane.
+            candidates = by_group
             if same_lane:
                 last = max(r["transport_round"] or 0 for r in same_lane)
-                candidates = [r for r in same_lane if (r["transport_round"] or 0) == last]
+                latest_lane = [r for r in same_lane if (r["transport_round"] or 0) == last]
+                if not any(r["group_id"] == gid for r in latest_lane):
+                    candidates = by_group + latest_lane
+                else:
+                    candidates = latest_lane
             groups = {(r["group_id"], r["phase"], r["business_round"]) for r in candidates}
         else:
             groups = {binding_key}
@@ -4113,6 +4177,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     unresolved_reasons.append(f"ambiguous_send:{m}")
                 elif m_latest["status"] == "conflict":
                     unresolved_reasons.append(f"latest_conflict:{m}")
+                elif m_latest["ledger_conflict"]:
+                    unresolved_reasons.append(f"ledger_conflict:{m}")
                 elif m_latest["ledger_cancelled"]:
                     unresolved_reasons.append(f"latest_cancelled:{m}")
                 elif m_latest["status"] == "accepted" and m not in pending_for_group:
