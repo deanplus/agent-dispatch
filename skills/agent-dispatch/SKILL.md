@@ -1,6 +1,7 @@
 ---
 name: agent-dispatch
-description: Cross-platform external agent and bot task dispatch skill using the [DISPATCH][<task_slug>] protocol (agent-dispatch/v1). Use ONLY when the user invokes /agent-dispatch, /to-agent <target>, /to-dot, /to-grok, /to-duet, or /to-antigravity, or explicitly asks to dispatch, hand off, or follow up on a task or cross-model review with an EXTERNAL agent or bot (such as OpenAI ChatGPT Dot, xAI Grok Bot, Anthropic Claude Duet, Google Antigravity, or Gemini Relay Inbox). Do NOT trigger for same-host internal subagent delegation.
+description: Cross-platform external agent and bot task dispatch skill using the [DISPATCH][task_slug] protocol (agent-dispatch/v1). Use ONLY when the user invokes /agent-dispatch, /to-agent TARGET, /to-dot, /to-grok, /to-duet, or /to-antigravity, or explicitly asks to dispatch, hand off, or follow up on a task or cross-model review with an EXTERNAL agent or bot (such as OpenAI ChatGPT Dot, xAI Grok Bot, Anthropic Claude Duet, Google Antigravity, or Gemini Relay Inbox). Do NOT trigger for same-host internal subagent delegation.
+license: MIT
 allowed-tools: gmail
 ---
 

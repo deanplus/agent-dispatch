@@ -69,10 +69,15 @@ In the second message, the HTML `<pre>` block preserved all nine lines while the
 
 With `dispatch_tool.py verify-receipt --search-json --ledger`, `ok: true` and `census_status: clean` can coexist with `dedup_status: none` and `sole_receipt: null`. Use `--out-accepted-body <private_0600_file>` to export a single clean admitted receipt body (created exclusively only when clean, conflict-free, error-free, and uniquely bound); `--out-body-dir` is diagnostic-only and mutually exclusive. After `ledger record-receipt`, shared archiving invokes `dispatch_tool.py accepted-receipt` to verify the bound `Review-Binding-v1` request, `acceptance_proof` snapshot, and body digest before accepting any external pass. Review verdict, coverage and authority to act remain separate checks.
 
+## License
+
+This project is licensed under the [MIT License](LICENSE). The [Skill copy](skills/agent-dispatch/LICENSE) travels with standalone installations.
+
 ## Directory Structure
 
 - `README.md`: Protocol overview, agent matrix, staged evidence table, `F1–F9` / `G1–G11` baselines, empirical records, and roadmap
-- `skills/agent-dispatch/` (14 skill files):
+- `skills/agent-dispatch/` (15 skill files):
+  - `LICENSE`: MIT license and copyright notice
   - `SKILL.md`: Lightweight cross-platform router, dual-transport boundary, and 9-field header contract
   - `references/inbound-triggers.md`: Decision table (§1), host-neutral Gates A–D (§1.1), host-neutral initiator review contract (§1.2), Dot `trigger-v1.6` (§2), Gemini `trigger-v1.7-r2` Stage 1 & compact Stage 2 templates (§3)
   - `references/agents/`: `gemini-app.md` (SSOT for Gemini `trigger-v1.7-r2`), `dot.md`, `antigravity.md`, `grok.md`, `duet.md`, `local-cli.md` (`host-local CLI only`), `_template.md`
@@ -91,7 +96,7 @@ With `dispatch_tool.py verify-receipt --search-json --ledger`, `ok: true` and `c
 
 | Stage | Target | Expected | Directly Observed Status | Verification Requirement |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Local Repo** | `<repo-root>` (`agent-dispatch`) | `v1.7` (`trigger-v1.7-r2`) + Antigravity polling/CLI & host-local CLI transport | **Local package updated & statically checked** (20 tracked repo files / 14 skill files + `tests/` & `scripts/check_docs.py`; static, unit, cross-repo archive integration, and `agy 1.6.4` live read-only write-denial tests; `codex_cli` read-only remains fail-closed pending live quota-unblocked testing) | `unittest`, `node --test`, `scripts/check_docs.py` frozen SHA-256 checks & cross-model review |
+| **1. Local Repo** | `<repo-root>` (`agent-dispatch`) | `v1.7` (`trigger-v1.7-r2`) + Antigravity polling/CLI & host-local CLI transport | **Local package updated & statically checked** (22 tracked repo files / 15 skill files + `tests/` & `scripts/check_docs.py`; static, unit, cross-repo archive integration, and `agy 1.6.4` live read-only write-denial tests; `codex_cli` read-only remains fail-closed pending live quota-unblocked testing) | `unittest`, `node --test`, `scripts/check_docs.py` frozen SHA-256 checks & cross-model review |
 | **2. Remote Skill Store** | Gemini skill store `agent-dispatch` | `trigger-v1.7-r2` | The owner confirmed sync and hash checks for the prior package on 2026-12-26. We have not independently read back that deployment or synced the current `SKILL.md` changes. Watcher operation requires separate verification. | Verify `spec_revision` and SHA-256 digests on read-back |
 | **3a. Legacy Global Listener** | Legacy fixed-session listener | Retired | **Deleted & verified empty via `schedules:list(include_all=true)`** | Full schedule list read-back |
 | **3b. Fast-Path & Fallback** | Initiating session `(peer_email, task_slug)` | `trigger-v1.7-r2` | **Pre-refactor `v1.7` live observations**: 3-poll smoke test, multi-round Fast-Path captures, one Stage 1 timeout -> Stage 2 mount -> Stage 3 teardown clean. **Post-refactor `trigger-v1.7-r2` live `G1–G11` pending** | Read back installed spec digests and test `G1–G11` live with `schedules:list` read-back |
