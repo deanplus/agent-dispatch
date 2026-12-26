@@ -1,4 +1,4 @@
-"""End-to-end cross-repo integration tests (real dispatch_tool.py + real review-archive.mts) and offline stats tests.
+"""End-to-end cross-repo integration tests (real dispatch_tool.py + installed agent-review-relay archive) and offline stats tests.
 
 All fixtures are 100% synthetic and run inside an isolated temporary HOME and temporary Git repo,
 never touching the user's real archive or sending real mail.
@@ -29,7 +29,7 @@ from test_dispatch_tool import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ARCHIVE_CLI = Path.home() / ".agents" / "workflows" / "review-archive.mts"
+ARCHIVE_CLI = Path.home() / ".agents" / "skills" / "agent-review-relay" / "scripts" / "relay.mts"
 GROK_EMAIL = "grok@x.ai"
 
 # Self-contained synthetic copy of the 13-row anonymized benchmark sample
@@ -75,7 +75,6 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         skills_parent = self.iso_home / ".agents" / "skills"
         skills_parent.mkdir(parents=True, mode=0o700)
         (skills_parent / "agent-dispatch").symlink_to(REPO_ROOT / "skills" / "agent-dispatch")
-        # The shared archive entry can be a launcher for a separately installed Skill.
         # Preserve the caller's installation layout without sharing its private archive.
         relay = Path.home() / ".agents" / "skills" / "agent-review-relay"
         if relay.is_dir():
@@ -124,7 +123,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
 
     def run_archive(self, command: str, arg: str, payload: dict | None = None) -> tuple[int, dict]:
         proc = subprocess.run(
-            ["node", "--experimental-strip-types", str(ARCHIVE_CLI.resolve()), command, arg],
+            ["node", "--experimental-strip-types", str(ARCHIVE_CLI.resolve()), "archive", command, arg],
             cwd=self.work_repo,
             env=self.env,
             input=json.dumps(payload) if payload is not None else None,
@@ -248,7 +247,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             "accepted_message_id": rcpt_msg_id,
         }
 
-    @unittest.skipUnless(ARCHIVE_CLI.exists(), "shared review-archive.mts not installed")
+    @unittest.skipUnless(ARCHIVE_CLI.exists(), "agent-review-relay Skill not installed")
     def test_real_cross_repo_dual_review_false_pass_prevention_and_replay(self) -> None:
         ledger_root = self.root / "ledger_root"
         ledger_root.mkdir(mode=0o700)
@@ -311,7 +310,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             self.assertFalse(exp_bad.exists(), f"Grok 5-line merged round {rnum} must never export accepted body")
             self.assertIn("line 1", vr_bad["messages"][0]["errors"][0])
 
-            # Attempting to force record into real review-archive.mts with candidate text MUST fail!
+            # Attempting to force record into installed agent-review-relay archive with candidate text MUST fail!
             cand_file = self.write_text(f"cand_gbad_{rnum}.txt", merged)
             vr_bad_p = self.write_json(f"gvr_bad_{rnum}.json", vr_bad)
             rc, ar_fail = self.run_archive(
