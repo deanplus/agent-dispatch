@@ -75,6 +75,11 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         skills_parent = self.iso_home / ".agents" / "skills"
         skills_parent.mkdir(parents=True, mode=0o700)
         (skills_parent / "agent-dispatch").symlink_to(REPO_ROOT / "skills" / "agent-dispatch")
+        # The shared archive entry can be a launcher for a separately installed Skill.
+        # Preserve the caller's installation layout without sharing its private archive.
+        relay = Path.home() / ".agents" / "skills" / "agent-review-relay"
+        if relay.is_dir():
+            (skills_parent / relay.name).symlink_to(relay.resolve(), target_is_directory=True)
 
         self.env = {
             "HOME": str(self.iso_home),
