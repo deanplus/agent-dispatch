@@ -3695,6 +3695,22 @@ def _safe_median(values: list[float]) -> float | None:
     return round(float(m), 3)
 
 
+def _summarize_segment(rows: list[dict[str, Any]], key: str, anomaly_key: str) -> dict[str, Any]:
+    denom = len(rows)
+    vals = [
+        r[key]
+        for r in rows
+        if isinstance(r.get(key), (int, float)) and r.get(anomaly_key) is None
+    ]
+    anomalies = sum(1 for r in rows if r.get(anomaly_key) is not None)
+    return {
+        "known_count": len(vals),
+        "eligible_count": denom,
+        "median_seconds": _safe_median(vals),
+        "anomaly_count": anomalies,
+    }
+
+
 def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
     reply_once_rows = [r for r in rows if r["reply_policy"] == "reply-once"]
     no_reply_rows = [r for r in rows if r["reply_policy"] != "reply-once"]
@@ -3702,6 +3718,7 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
     accepted = sum(1 for r in reply_once_rows if r["status"] == "accepted")
     incomplete = sum(1 for r in reply_once_rows if r["status"] != "accepted")
     conflicts = sum(1 for r in reply_once_rows if r["status"] == "conflict")
+    ambiguous = sum(1 for r in reply_once_rows if r["status"] == "ambiguous")
     missing_timing = sum(1 for r in reply_once_rows if r["missing_timing"])
     neg_anomalies = sum(1 for r in reply_once_rows if r["timing_anomaly"] == "negative_arrival_delta")
     valid_arrivals = [
@@ -3719,6 +3736,20 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for r in reply_once_rows:
         st = str(r["status"])
         status_breakdown[st] = status_breakdown.get(st, 0) + 1
+    segments = {
+        "initiation_to_sent": _summarize_segment(
+            reply_once_rows, "initiation_to_sent_seconds", "initiation_to_sent_anomaly"
+        ),
+        "sent_to_inbox": _summarize_segment(
+            reply_once_rows, "arrival_seconds", "timing_anomaly"
+        ),
+        "inbox_to_observation": _summarize_segment(
+            reply_once_rows, "inbox_to_observation_seconds", "inbox_to_observation_anomaly"
+        ),
+        "observation_to_acceptance": _summarize_segment(
+            reply_once_rows, "observation_to_acceptance_seconds", "observation_to_acceptance_anomaly"
+        ),
+    }
     return {
         "sample_count": denom,
         "no_reply_count": len(no_reply_rows),
@@ -3726,13 +3757,24 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "acceptance_rate": round(accepted / denom, 4) if denom > 0 else None,
         "incomplete_count": incomplete,
         "conflict_count": conflicts,
+        "ambiguous_count": ambiguous,
         "status_breakdown": status_breakdown,
         "missing_timing_count": missing_timing,
         "negative_timing_anomaly_count": neg_anomalies,
         "median_arrival_seconds": _safe_median(valid_arrivals),
         "accepted_median_arrival_seconds": _safe_median(accepted_arrivals),
         "total_empty_polls": sum(poll_counts) if poll_counts else None,
+        "segments": segments,
     }
+
+
+def _compute_segment(start: float | None, end: float | None, anomaly_name: str) -> tuple[float | None, str | None]:
+    if start is None or end is None:
+        return None, None
+    delta = end - start
+    if delta < 0:
+        return None, anomaly_name
+    return round(delta, 3), None
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -3741,9 +3783,20 @@ def cmd_stats(args: argparse.Namespace) -> None:
     if not ledger_paths and not csv_paths:
         emit({"ok": False, "errors": ["stats requires at least one --ledger or --csv input"]}, 2)
 
-    # Ledger identity uses the normalized mailbox, even when several peers share a role.
-    seen_ledger_keys: dict[tuple[str, str, str], str] = {}
-    seen_pending_keys: set[tuple[str, str, str]] = set()
+    cutoff_utc: str | None = None
+    cutoff_epoch: float | None = None
+    if getattr(args, "cutoff_utc", None) is not None:
+        cutoff_utc = parse_utc_iso(args.cutoff_utc)
+        cutoff_epoch = _iso_to_epoch_sec(args.cutoff_utc)
+        if cutoff_utc is None or cutoff_epoch is None:
+            emit({"ok": False, "errors": [f"invalid --cutoff-utc (requires UTC ISO-8601): {args.cutoff_utc!r}"]}, 2)
+
+    # Deduplicate by (owner_mailbox, slug, peer_mailbox, immutable provider message_id)
+    # so repeated views of the same send collapse once while conflicting views fail closed.
+    seen_ledger_keys: dict[tuple[str, str, str, str], str] = {}
+    confirmed_request_keys: set[tuple[str, str, str, str]] = set()
+    seen_pending_keys: set[tuple[str, str, str, str]] = set()
+    pending_replacements_by_group: dict[tuple[str, str, int], dict[str, set[str]]] = {}
     ledger_dup_skipped = 0
     ledger_rows: list[dict[str, Any]] = []
 
@@ -3752,25 +3805,49 @@ def cmd_stats(args: argparse.Namespace) -> None:
             ledger = require_ledger(ledger_real)
             slug = str(ledger.get("task_slug") or "")
             peer = str(ledger.get("peer_agent_id") or "")
+            owner_mailbox = str(ledger.get("owner_email") or "").strip().lower()
             mailbox = str(ledger.get("peer_email") or peer).strip().lower()
             task_state = str(ledger.get("task_state") or "active")
             sent_reqs = ledger.get("sent_requests") or {}
             receipts = ledger.get("receipts") or {}
             pending = ledger.get("pending_send")
+
+            latest_confirmed_binding: tuple[str, str, int] | None = None
+            latest_confirmed_round = -1
+            if isinstance(sent_reqs, dict):
+                for srec in sent_reqs.values():
+                    if not isinstance(srec, dict) or srec.get("sent_label_verified") is not True:
+                        continue
+                    rb = srec.get("review_binding") if isinstance(srec.get("review_binding"), dict) else None
+                    if not rb:
+                        continue
+                    tr = srec.get("transport_round") if isinstance(srec.get("transport_round"), int) else srec.get("round")
+                    if type(tr) is int and tr > latest_confirmed_round:
+                        latest_confirmed_round = tr
+                        latest_confirmed_binding = (rb["review_id"], rb["phase"], rb["round"])
+
             if (
                 isinstance(pending, dict)
                 and pending.get("next_round_sent_state") in {"awaiting_confirmation", "unknown"}
                 and isinstance(pending.get("request_id"), str)
                 and pending["request_id"] not in (sent_reqs if isinstance(sent_reqs, dict) else {})
             ):
-                pkey = (slug, mailbox, pending["request_id"])
-                seen_pending_keys.add(pkey)
+                p_init = _iso_to_epoch_sec(pending.get("initiated_at_utc"))
+                if cutoff_epoch is None or p_init is None or p_init <= cutoff_epoch:
+                    pkey = (owner_mailbox, slug, mailbox, pending["request_id"])
+                    seen_pending_keys.add(pkey)
+                    if latest_confirmed_binding is not None:
+                        p_gid = pending.get("group_id")
+                        if p_gid is None or p_gid == latest_confirmed_binding[0]:
+                            pending_replacements_by_group.setdefault(latest_confirmed_binding, {}).setdefault(
+                                peer, set()
+                            ).add(pending["request_id"])
+
             if not isinstance(sent_reqs, dict):
                 continue
             for req_id, srec in sent_reqs.items():
                 if not isinstance(srec, dict) or srec.get("sent_label_verified") is not True:
                     continue
-                dedup_key = (slug, mailbox, req_id)
 
                 hdrs = srec.get("headers") or {}
                 reply_policy = str(hdrs.get("reply_policy") or "reply-once")
@@ -3781,6 +3858,32 @@ def cmd_stats(args: argparse.Namespace) -> None:
                 b_round = rb["round"] if rb else None
                 req_reviewers = rb["required_reviewers"] if rb else None
 
+                init_epoch = _iso_to_epoch_sec(srec.get("initiated_at_utc"))
+                sent_ms = valid_epoch_ms(srec.get("sent_internal_date_ms"))
+                sent_epoch = (
+                    (sent_ms / 1000.0)
+                    if sent_ms is not None
+                    else _iso_to_epoch_sec(srec.get("send_confirmed_at_utc"))
+                )
+
+                # Apply inclusive UTC cutoff when requested: freeze snapshot without mutating history.
+                if cutoff_epoch is not None:
+                    if init_epoch is not None and init_epoch > cutoff_epoch:
+                        continue
+                    if sent_epoch is None or sent_epoch > cutoff_epoch:
+                        if reply_policy == "reply-once" and (init_epoch is None or init_epoch <= cutoff_epoch):
+                            pkey = (owner_mailbox, slug, mailbox, req_id)
+                            seen_pending_keys.add(pkey)
+                            if group_id and phase and isinstance(b_round, int):
+                                pending_replacements_by_group.setdefault((group_id, phase, b_round), {}).setdefault(
+                                    peer, set()
+                                ).add(req_id)
+                        continue
+
+                raw_mid = srec.get("message_id")
+                send_id = raw_mid.strip() if isinstance(raw_mid, str) and raw_mid.strip() else f"req:{req_id}"
+                dedup_key = (owner_mailbox, slug, mailbox, send_id)
+
                 rrec = receipts.get(req_id) if isinstance(receipts, dict) else None
                 observation = canonical_json_sha256([peer, srec, rrec, task_state == "cancelled", group_id])
                 if dedup_key in seen_ledger_keys:
@@ -3789,8 +3892,16 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     ledger_dup_skipped += 1
                     continue
                 seen_ledger_keys[dedup_key] = observation
+                confirmed_request_keys.add((owner_mailbox, slug, mailbox, req_id))
+
                 has_conflict = isinstance(rrec, dict) and rrec.get("status") == "conflict"
-                accepted = isinstance(rrec, dict) and bool(rrec.get("accepted_message_id")) and not has_conflict
+                raw_acc_epoch = _iso_to_epoch_sec(rrec.get("accepted_at_utc")) if isinstance(rrec, dict) else None
+                raw_accepted = isinstance(rrec, dict) and bool(rrec.get("accepted_message_id")) and not has_conflict
+                if cutoff_epoch is not None:
+                    accepted = raw_accepted and (raw_acc_epoch is not None and raw_acc_epoch <= cutoff_epoch)
+                else:
+                    accepted = raw_accepted
+
                 if reply_policy == "no-reply":
                     status = "no_reply"
                 elif has_conflict:
@@ -3803,9 +3914,19 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     status = "incomplete"
 
                 verdict = rrec.get("review_verdict") if (accepted and isinstance(rrec, dict)) else None
-                sent_ms = valid_epoch_ms(srec.get("sent_internal_date_ms"))
                 recv_ms = valid_epoch_ms(rrec.get("received_internal_date_ms")) if isinstance(rrec, dict) else None
+                recv_epoch = (recv_ms / 1000.0) if recv_ms is not None else None
+                if cutoff_epoch is not None and recv_epoch is not None and recv_epoch > cutoff_epoch:
+                    recv_epoch = None
+                    recv_ms = None
 
+                raw_obs_epoch = _iso_to_epoch_sec(rrec.get("first_observed_at_utc")) if isinstance(rrec, dict) else None
+                obs_epoch = raw_obs_epoch if (cutoff_epoch is None or (raw_obs_epoch is not None and raw_obs_epoch <= cutoff_epoch)) else None
+                acc_epoch = raw_acc_epoch if accepted else None
+
+                init_to_sent, init_to_sent_anom = _compute_segment(
+                    init_epoch, sent_epoch, "negative_initiation_to_sent"
+                )
                 arrival_sec: float | None = None
                 timing_anomaly: str | None = None
                 if sent_ms is not None and recv_ms is not None:
@@ -3815,18 +3936,25 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     else:
                         arrival_sec = round(delta, 3)
 
+                inbox_to_obs, inbox_to_obs_anom = _compute_segment(
+                    recv_epoch, obs_epoch, "negative_inbox_to_observation"
+                )
+                obs_to_acc, obs_to_acc_anom = _compute_segment(
+                    obs_epoch, acc_epoch, "negative_observation_to_acceptance"
+                )
+
                 missing_timing = reply_policy == "reply-once" and accepted and arrival_sec is None and timing_anomaly is None
                 epc = rrec.get("empty_poll_count") if isinstance(rrec, dict) else None
                 if isinstance(epc, bool) or not isinstance(epc, int) or epc < 0:
                     epc = None
 
-                init_epoch = _iso_to_epoch_sec(srec.get("initiated_at_utc"))
-                acc_epoch = _iso_to_epoch_sec(rrec.get("accepted_at_utc")) if (accepted and isinstance(rrec, dict)) else None
-
                 ledger_rows.append(
                     {
                         "source_kind": "ledger",
                         "channel": "email",
+                        "owner_mailbox": owner_mailbox,
+                        "request_id": req_id,
+                        "message_id": send_id,
                         "group_id": group_id,
                         "phase": phase,
                         "business_round": b_round,
@@ -3837,15 +3965,38 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         "transport_round": t_round,
                         "reply_policy": reply_policy,
                         "status": status,
+                        "ledger_cancelled": task_state == "cancelled",
                         "verdict": verdict,
+                        "initiation_to_sent_seconds": init_to_sent,
+                        "initiation_to_sent_anomaly": init_to_sent_anom,
                         "arrival_seconds": arrival_sec,
                         "timing_anomaly": timing_anomaly,
+                        "inbox_to_observation_seconds": inbox_to_obs,
+                        "inbox_to_observation_anomaly": inbox_to_obs_anom,
+                        "observation_to_acceptance_seconds": obs_to_acc,
+                        "observation_to_acceptance_anomaly": obs_to_acc_anom,
                         "missing_timing": missing_timing,
                         "empty_poll_count": epc,
                         "init_epoch": init_epoch,
                         "acc_epoch": acc_epoch,
                     }
                 )
+
+    # Detect two distinct confirmed provider message IDs reusing one request_id in the same lane:
+    # count both in denominator, mark both ambiguous, and credit neither.
+    by_req_identity: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for row in ledger_rows:
+        if row["reply_policy"] == "reply-once":
+            rkey = (row["owner_mailbox"], row["lane"][0], row["lane"][1], row["request_id"])
+            by_req_identity.setdefault(rkey, []).append(row)
+    for dup_group in by_req_identity.values():
+        if len(dup_group) > 1:
+            for row in dup_group:
+                row["status"] = "ambiguous"
+                row["verdict"] = None
+                row["acc_epoch"] = None
+                row["observation_to_acceptance_seconds"] = None
+                row["observation_to_acceptance_anomaly"] = None
 
     # Compute ledger breakdowns (bound group rounds vs unbound lanes, retries vs distinct reviewers)
     ledger_by_cpp: dict[str, list[dict[str, Any]]] = {}
@@ -3860,7 +4011,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
             unbound_lanes += 1
 
     group_round_summaries: list[dict[str, Any]] = []
-    total_same_peer_retries = 0
+    total_same_peer_retries: int | None = 0
     for (gid, ph, br), rlist in sorted(bound_rounds.items()):
         ro_rows = [r for r in rlist if r["reply_policy"] == "reply-once"]
         by_peer: dict[str, list[dict[str, Any]]] = {}
@@ -3869,32 +4020,80 @@ def cmd_stats(args: argparse.Namespace) -> None:
         # Transport rounds order requests only within one peer/slug ledger.
         binding_conflict = any(r["binding"] != rlist[0]["binding"] for r in rlist)
         req_revs = None if binding_conflict else rlist[0]["required_reviewers"]
+        retries_by_peer: dict[str, int | None] = {}
+        retries_unknown = binding_conflict
         retries = 0
-        latest = {}
-        for peer, lanes in by_peer.items():
-            rounds = [r["transport_round"] for r in lanes]
-            if (binding_conflict or len({r["lane"] for r in lanes}) != 1
-                    or not all(type(n) is int and n > 0 for n in rounds)
-                    or len(set(rounds)) != len(rounds)):
-                continue
-            retries += len(lanes) - 1
-            latest[peer] = max(lanes, key=lambda r: r["transport_round"])
-        total_same_peer_retries += retries
+        latest: dict[str, dict[str, Any]] = {}
+        unresolved_reasons: list[str] = []
 
+        if binding_conflict:
+            unresolved_reasons.append("binding_conflict")
+
+        for peer_name, lanes in sorted(by_peer.items()):
+            rounds = [r["transport_round"] for r in lanes]
+            if (
+                binding_conflict
+                or len({r["lane"] for r in lanes}) != 1
+                or not all(type(n) is int and n > 0 for n in rounds)
+                or len(set(rounds)) != len(rounds)
+            ):
+                retries_by_peer[peer_name] = None
+                retries_unknown = True
+                if not binding_conflict:
+                    unresolved_reasons.append(f"ambiguous_order:{peer_name}")
+                continue
+            peer_retries = len(lanes) - 1
+            retries_by_peer[peer_name] = peer_retries
+            retries += peer_retries
+            latest[peer_name] = max(lanes, key=lambda r: r["transport_round"])
+
+        group_retries: int | None = None if retries_unknown else retries
+        if group_retries is None:
+            total_same_peer_retries = None
+        elif total_same_peer_retries is not None:
+            total_same_peer_retries += group_retries
+
+        pending_for_group = pending_replacements_by_group.get((gid, ph, br)) or {}
+        per_send_accepted = sum(1 for r in ro_rows if r["status"] == "accepted")
+        per_send_rate = round(per_send_accepted / len(ro_rows), 4) if ro_rows else None
+
+        required_lanes_latest_accepted = 0
+        required_lanes_total = len(req_revs) if req_revs else None
         quorum_complete = False
-        business_passed = False
+        business_passed: bool | None = False
         completion_status = "binding_conflict" if binding_conflict else "unbound_quorum"
         parallel_completion_sec: float | None = None
         parallel_timing_anomaly: str | None = None
 
         if req_revs:
-            quorum_complete = all(latest.get(m, {}).get("status") == "accepted" for m in req_revs)
+            for m in req_revs:
+                if pending_for_group.get(m):
+                    unresolved_reasons.append(f"pending_replacement:{m}")
+                m_latest = latest.get(m)
+                if m_latest is None:
+                    continue
+                if m_latest["status"] == "ambiguous":
+                    unresolved_reasons.append(f"ambiguous_send:{m}")
+                elif m_latest["status"] == "conflict":
+                    unresolved_reasons.append(f"latest_conflict:{m}")
+                elif m_latest["ledger_cancelled"]:
+                    unresolved_reasons.append(f"latest_cancelled:{m}")
+                elif m_latest["status"] == "accepted" and not pending_for_group.get(m):
+                    required_lanes_latest_accepted += 1
+
+            unresolved_reasons = sorted(set(unresolved_reasons))
+            quorum_complete = (
+                not unresolved_reasons
+                and required_lanes_latest_accepted == len(req_revs)
+            )
             if quorum_complete and all(latest[m]["verdict"] == "approved" for m in req_revs):
                 # Only the archive can establish coverage and trusted session confirmation.
                 business_passed = None
                 completion_status = "quorum_approved"
             elif quorum_complete:
                 completion_status = "quorum_complete_not_approved"
+            elif unresolved_reasons:
+                completion_status = "quorum_unresolved"
             else:
                 completion_status = "quorum_incomplete"
 
@@ -3915,8 +4114,19 @@ def cmd_stats(args: argparse.Namespace) -> None:
                 "business_round": br,
                 "required_reviewers": req_revs,
                 "dispatched_requests": len(ro_rows),
+                "per_send_accepted": per_send_accepted,
+                "per_send_acceptance_rate": per_send_rate,
+                "required_lanes_latest_accepted": required_lanes_latest_accepted if req_revs else None,
+                "required_lanes_total": required_lanes_total,
+                "required_lane_acceptance_rate": (
+                    round(required_lanes_latest_accepted / required_lanes_total, 4)
+                    if required_lanes_total
+                    else None
+                ),
                 "distinct_peers": sorted(by_peer.keys()),
-                "same_peer_retries": retries,
+                "same_peer_retries": group_retries,
+                "same_peer_retries_by_peer": retries_by_peer,
+                "unresolved_reasons": unresolved_reasons,
                 "quorum_complete": quorum_complete,
                 "business_passed": business_passed,
                 "completion_status": completion_status,
@@ -3928,7 +4138,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
     ledger_summary = {
         "input_ledgers": len(ledger_paths),
         "duplicate_observations_skipped": ledger_dup_skipped,
-        "unconfirmed_pending_sends": len(seen_pending_keys.difference(seen_ledger_keys)),
+        "unconfirmed_pending_sends": len(seen_pending_keys.difference(confirmed_request_keys)),
         "overall": _summarize_bucket(ledger_rows),
         "bound_business_rounds": len(group_round_summaries),
         "unbound_lanes": unbound_lanes,
@@ -4119,7 +4329,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
     emit(
         {
             "ok": True,
-            "stats_schema_version": "dispatch-stats-v1",
+            "stats_schema_version": "dispatch-stats-v2",
+            "cutoff_utc": cutoff_utc,
             "round_limits": ROUND_LIMITS,
             "ledgers": ledger_summary,
             "historical_csv": csv_summary,
@@ -4316,6 +4527,7 @@ def build_parser() -> argparse.ArgumentParser:
     pst.add_argument("--ledger", action="append", default=[])
     pst.add_argument("--csv", action="append", default=[])
     pst.add_argument("--out-csv")
+    pst.add_argument("--cutoff-utc", help="Optional inclusive UTC ISO-8601 cutoff to freeze the event snapshot.")
     pst.set_defaults(func=cmd_stats)
 
     return p

@@ -591,6 +591,362 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         for forbidden in (PEER_EMAIL, GROK_EMAIL, OWNER_EMAIL, "Inspect target"):
             self.assertNotIn(forbidden, csv_text)
 
+    def test_stats_v2_fixture_counterexamples_cutoff_and_segments(self) -> None:
+        """Verify approved metrics v2 R2 rules: cutoff snapshots, per-send vs latest-lane,
+        duplicate request_id ambiguity, pending replacement, multi-lane ambiguity,
+        cancellation after acceptance, and 4-segment timing without clamping.
+        """
+        rb = {
+            "review_id": "2026-12-26-metrics-v2-0001",
+            "phase": "proposal",
+            "round": 1,
+            "target": self.c1,
+            "proposal_sha256": "a" * 64,
+            "required_reviewers": ["dot", "grok"],
+        }
+        base_epoch = 1798279200  # 2026-12-26T10:00:00Z
+
+        def iso_at(sec: int) -> str:
+            return f"2026-12-26T10:00:{sec:02d}Z"
+
+        def ms_at(sec: int) -> int:
+            return (base_epoch + sec) * 1000
+
+        def make_ledger(
+            slug: str,
+            peer: str,
+            email: str,
+            sent_reqs: dict,
+            receipts: dict,
+            *,
+            pending: dict | None = None,
+            task_state: str = "active",
+        ) -> dict:
+            return {
+                "schema_version": "antigravity-ledger-v1",
+                "task_slug": slug,
+                "task_kind": "review",
+                "owner_conversation_id": CONV_ID,
+                "local_agent_id": "antigravity",
+                "peer_agent_id": peer,
+                "peer_email": email,
+                "owner_email": OWNER_EMAIL,
+                "review_mode": "read-only",
+                "task_state": task_state,
+                "has_conflict": False,
+                "generation": 0,
+                "current_round": len(sent_reqs),
+                "current_request_id": list(sent_reqs.keys())[-1] if sent_reqs else None,
+                "pending_send": pending,
+                "poller": {"poller_task_id": None, "poller_phase": "none", "listener_cleanup_state": "not_mounted"},
+                "poller_transition": {"state": "idle"},
+                "sent_requests": sent_reqs,
+                "receipts": receipts,
+            }
+
+        def mk_sent(
+            req_id: str,
+            msg_id: str,
+            peer: str,
+            email: str,
+            slug: str,
+            t_round: int,
+            init_s: int,
+            sent_s: int,
+        ) -> dict:
+            return {
+                "round": t_round,
+                "transport_round": t_round,
+                "message_id": msg_id,
+                "thread_id": msg_id,
+                "sent_label_verified": True,
+                "single_recipient_verified": True,
+                "from_email": OWNER_EMAIL,
+                "to_email": email,
+                "subject": f"[DISPATCH][{slug}] R2 Fixture",
+                "headers": {
+                    "protocol": "agent-dispatch/v1",
+                    "kind": "request",
+                    "task_slug": slug,
+                    "request_id": req_id,
+                    "in_reply_to": "none",
+                    "from": "antigravity",
+                    "to": peer,
+                    "mode": "new" if t_round == 1 else "followup",
+                    "reply_policy": "reply-once",
+                },
+                "content_sha256": "b" * 64,
+                "review_binding": rb,
+                "initiated_at_utc": iso_at(init_s),
+                "sent_internal_date_ms": ms_at(sent_s),
+            }
+
+        def mk_rcpt(msg_id: str, inbox_s: int, obs_s: int, acc_s: int, verdict: str = "approved") -> dict:
+            return {
+                "accepted_message_id": msg_id,
+                "accepted_digest": "c" * 64,
+                "review_verdict": verdict,
+                "status": "awaiting_user",
+                "received_internal_date_ms": ms_at(inbox_s),
+                "first_observed_at_utc": iso_at(obs_s),
+                "accepted_at_utc": iso_at(acc_s),
+            }
+
+        # 1. Main R2 fixture (t=40) + cutoff snapshots (t=19, t=20, t=21, t=35, t=40)
+        l_a = self.write_json(
+            "v2_main_a.json",
+            make_ledger(
+                "fix_main",
+                "dot",
+                PEER_EMAIL,
+                {
+                    "a1_000001": mk_sent("a1_000001", "m_a1", "dot", PEER_EMAIL, "fix_main", 1, 0, 2),
+                    "a2_000002": mk_sent("a2_000002", "m_a2", "dot", PEER_EMAIL, "fix_main", 2, 20, 21),
+                },
+                {
+                    "a2_000002": mk_rcpt("r_a2", 30, 35, 36),
+                },
+            ),
+        )
+        l_b = self.write_json(
+            "v2_main_b.json",
+            make_ledger(
+                "fix_main",
+                "grok",
+                GROK_EMAIL,
+                {
+                    "b1_000001": mk_sent("b1_000001", "m_b1", "grok", GROK_EMAIL, "fix_main", 1, 1, 3),
+                },
+                {
+                    "b1_000001": mk_rcpt("r_b1", 12, 16, 17),
+                },
+            ),
+        )
+        rc, st40 = self.run_dispatch("stats", "--ledger", l_a, "--ledger", l_b, "--ledger", l_b, "--cutoff-utc", iso_at(40))
+        self.assertEqual(rc, 0, st40)
+        self.assertEqual(st40["stats_schema_version"], "dispatch-stats-v2")
+        self.assertEqual(st40["cutoff_utc"], iso_at(40))
+        ov = st40["ledgers"]["overall"]
+        self.assertEqual(ov["sample_count"], 3)
+        self.assertEqual(ov["accepted_count"], 2)
+        self.assertIsNone(ov["total_empty_polls"])
+        self.assertEqual(ov["segments"]["initiation_to_sent"]["known_count"], 3)
+        self.assertEqual(ov["segments"]["initiation_to_sent"]["eligible_count"], 3)
+        self.assertEqual(ov["segments"]["initiation_to_sent"]["median_seconds"], 2.0)
+        self.assertEqual(ov["segments"]["sent_to_inbox"]["known_count"], 2)
+        self.assertEqual(ov["segments"]["sent_to_inbox"]["median_seconds"], 9.0)
+        self.assertEqual(ov["segments"]["inbox_to_observation"]["known_count"], 2)
+        self.assertEqual(ov["segments"]["inbox_to_observation"]["median_seconds"], 4.5)
+        self.assertEqual(ov["segments"]["observation_to_acceptance"]["known_count"], 2)
+        self.assertEqual(ov["segments"]["observation_to_acceptance"]["median_seconds"], 1.0)
+        gr = st40["ledgers"]["group_rounds"][0]
+        self.assertEqual(gr["per_send_accepted"], 2)
+        self.assertEqual(gr["required_lanes_latest_accepted"], 2)
+        self.assertEqual(gr["required_lanes_total"], 2)
+        self.assertEqual(gr["same_peer_retries"], 1)
+        self.assertTrue(gr["quorum_complete"])
+        self.assertEqual(gr["parallel_completion_seconds"], 36.0)
+        self.assertIsNone(gr["business_passed"])
+
+        # Cutoff t=20: A2 initiated at 20, sent at 21 -> unconfirmed intent at t=20
+        rc, st20 = self.run_dispatch("stats", "--ledger", l_a, "--ledger", l_b, "--cutoff-utc", iso_at(20))
+        self.assertEqual(rc, 0, st20)
+        self.assertEqual(st20["ledgers"]["overall"]["sample_count"], 2)
+        self.assertEqual(st20["ledgers"]["overall"]["accepted_count"], 1)
+        self.assertEqual(st20["ledgers"]["unconfirmed_pending_sends"], 1)
+        self.assertFalse(st20["ledgers"]["group_rounds"][0]["quorum_complete"])
+        self.assertEqual(st20["ledgers"]["group_rounds"][0]["same_peer_retries"], 0)
+
+        # Cutoff t=35: A2 confirmed at 21, observed at 35, not accepted until 36 -> 1/3 per-send, 1/2 latest
+        rc, st35 = self.run_dispatch("stats", "--ledger", l_a, "--ledger", l_b, "--cutoff-utc", iso_at(35))
+        self.assertEqual(rc, 0, st35)
+        self.assertEqual(st35["ledgers"]["overall"]["sample_count"], 3)
+        self.assertEqual(st35["ledgers"]["overall"]["accepted_count"], 1)
+        self.assertEqual(st35["ledgers"]["group_rounds"][0]["required_lanes_latest_accepted"], 1)
+        self.assertFalse(st35["ledgers"]["group_rounds"][0]["quorum_complete"])
+
+        # 2. Grok counterexample: A1 accepted, B1 accepted, A2 confirmed & unaccepted -> 2/3 per-send, 1/2 latest
+        l_a_grok = self.write_json(
+            "v2_grok_ce.json",
+            make_ledger(
+                "fix_grok_ce",
+                "dot",
+                PEER_EMAIL,
+                {
+                    "a1_000001": mk_sent("a1_000001", "mg_a1", "dot", PEER_EMAIL, "fix_grok_ce", 1, 0, 2),
+                    "a2_000002": mk_sent("a2_000002", "mg_a2", "dot", PEER_EMAIL, "fix_grok_ce", 2, 20, 21),
+                },
+                {
+                    "a1_000001": mk_rcpt("rg_a1", 8, 9, 10),
+                },
+            ),
+        )
+        rc, st_gce = self.run_dispatch("stats", "--ledger", l_a_grok, "--ledger", l_b, "--cutoff-utc", iso_at(40))
+        self.assertEqual(rc, 0, st_gce)
+        gr_gce = st_gce["ledgers"]["group_rounds"][0]
+        self.assertEqual(gr_gce["per_send_accepted"], 2)
+        self.assertEqual(gr_gce["dispatched_requests"], 3)
+        self.assertEqual(gr_gce["required_lanes_latest_accepted"], 1)
+        self.assertFalse(gr_gce["quorum_complete"])
+        self.assertEqual(gr_gce["completion_status"], "quorum_incomplete")
+        self.assertIsNone(gr_gce["parallel_completion_seconds"])
+
+        # 3. Dot B3 pending replacement: A1 & B1 accepted, A2 unconfirmed replacement blocks completion
+        l_a_pend = self.write_json(
+            "v2_pend_a.json",
+            make_ledger(
+                "fix_pend",
+                "dot",
+                PEER_EMAIL,
+                {
+                    "a1_000001": mk_sent("a1_000001", "mp_a1", "dot", PEER_EMAIL, "fix_pend", 1, 0, 2),
+                },
+                {
+                    "a1_000001": mk_rcpt("rp_a1", 8, 9, 10),
+                },
+                pending={
+                    "request_id": "a2_000002",
+                    "round": 2,
+                    "mode": "followup",
+                    "reply_policy": "reply-once",
+                    "confirm_card_state": "in_flight",
+                    "next_round_sent_state": "awaiting_confirmation",
+                    "initiated_at_utc": iso_at(20),
+                },
+            ),
+        )
+        # At t=19 before A2 intent -> 2/2 complete, 17s
+        rc, st_p19 = self.run_dispatch("stats", "--ledger", l_a_pend, "--ledger", l_b, "--cutoff-utc", iso_at(19))
+        self.assertEqual(rc, 0, st_p19)
+        self.assertTrue(st_p19["ledgers"]["group_rounds"][0]["quorum_complete"])
+        self.assertEqual(st_p19["ledgers"]["group_rounds"][0]["parallel_completion_seconds"], 17.0)
+        # At t=20 -> A2 pending replacement blocks completion (no phantom retry)
+        rc, st_p20 = self.run_dispatch("stats", "--ledger", l_a_pend, "--ledger", l_b, "--cutoff-utc", iso_at(20))
+        self.assertEqual(rc, 0, st_p20)
+        gr_p20 = st_p20["ledgers"]["group_rounds"][0]
+        self.assertEqual(gr_p20["per_send_accepted"], 2)
+        self.assertEqual(gr_p20["required_lanes_latest_accepted"], 1)
+        self.assertEqual(gr_p20["same_peer_retries"], 0)
+        self.assertFalse(gr_p20["quorum_complete"])
+        self.assertEqual(gr_p20["completion_status"], "quorum_unresolved")
+        self.assertIn("pending_replacement:dot", gr_p20["unresolved_reasons"])
+        self.assertIsNone(gr_p20["parallel_completion_seconds"])
+
+        # 4. Dot B2 duplicate request_id across two distinct provider message_ids -> both ambiguous, neither credited
+        l_dup1 = self.write_json(
+            "v2_dup1.json",
+            make_ledger(
+                "fix_dup",
+                "dot",
+                PEER_EMAIL,
+                {"a1_000001": mk_sent("a1_000001", "m_dup_1", "dot", PEER_EMAIL, "fix_dup", 1, 0, 2)},
+                {"a1_000001": mk_rcpt("r_dup", 8, 9, 10)},
+            ),
+        )
+        l_dup2 = self.write_json(
+            "v2_dup2.json",
+            make_ledger(
+                "fix_dup",
+                "dot",
+                PEER_EMAIL,
+                {"a1_000001": mk_sent("a1_000001", "m_dup_2", "dot", PEER_EMAIL, "fix_dup", 2, 4, 5)},
+                {"a1_000001": mk_rcpt("r_dup", 8, 9, 10)},
+            ),
+        )
+        rc, st_dup = self.run_dispatch("stats", "--ledger", l_dup1, "--ledger", l_dup2, "--ledger", l_b)
+        self.assertEqual(rc, 0, st_dup)
+        self.assertEqual(st_dup["ledgers"]["overall"]["sample_count"], 3)
+        self.assertEqual(st_dup["ledgers"]["overall"]["accepted_count"], 1)
+        self.assertEqual(st_dup["ledgers"]["overall"]["ambiguous_count"], 2)
+        gr_dup = st_dup["ledgers"]["group_rounds"][0]
+        self.assertEqual(gr_dup["per_send_accepted"], 1)
+        self.assertEqual(gr_dup["required_lanes_latest_accepted"], 1)
+        self.assertFalse(gr_dup["quorum_complete"])
+        self.assertEqual(gr_dup["completion_status"], "quorum_unresolved")
+        self.assertIn("ambiguous_send:dot", gr_dup["unresolved_reasons"])
+
+        # 5. Multi-lane ambiguous order -> retries unknown (None), completion blocked
+        l_ml1 = self.write_json(
+            "v2_ml1.json",
+            make_ledger(
+                "fix_ml_1",
+                "dot",
+                PEER_EMAIL,
+                {"a1_000001": mk_sent("a1_000001", "m_ml1", "dot", PEER_EMAIL, "fix_ml_1", 1, 0, 2)},
+                {"a1_000001": mk_rcpt("r_ml1", 8, 9, 10)},
+            ),
+        )
+        l_ml2 = self.write_json(
+            "v2_ml2.json",
+            make_ledger(
+                "fix_ml_2",
+                "dot",
+                PEER_EMAIL,
+                {"a2_000002": mk_sent("a2_000002", "m_ml2", "dot", PEER_EMAIL, "fix_ml_2", 1, 5, 6)},
+                {"a2_000002": mk_rcpt("r_ml2", 12, 13, 14)},
+            ),
+        )
+        rc, st_ml = self.run_dispatch("stats", "--ledger", l_ml1, "--ledger", l_ml2, "--ledger", l_b)
+        self.assertEqual(rc, 0, st_ml)
+        self.assertIsNone(st_ml["ledgers"]["same_peer_retries"])
+        gr_ml = st_ml["ledgers"]["group_rounds"][0]
+        self.assertIsNone(gr_ml["same_peer_retries"])
+        self.assertIsNone(gr_ml["same_peer_retries_by_peer"]["dot"])
+        self.assertEqual(gr_ml["same_peer_retries_by_peer"]["grok"], 0)
+        self.assertFalse(gr_ml["quorum_complete"])
+        self.assertEqual(gr_ml["completion_status"], "quorum_unresolved")
+        self.assertIn("ambiguous_order:dot", gr_ml["unresolved_reasons"])
+
+        # 6. Cancellation after acceptance: preserves historical 2/3, blocks review completion (1/2 latest)
+        l_can = self.write_json(
+            "v2_can.json",
+            make_ledger(
+                "fix_can",
+                "dot",
+                PEER_EMAIL,
+                {
+                    "a1_000001": mk_sent("a1_000001", "mc_a1", "dot", PEER_EMAIL, "fix_can", 1, 0, 2),
+                    "a2_000002": mk_sent("a2_000002", "mc_a2", "dot", PEER_EMAIL, "fix_can", 2, 20, 21),
+                },
+                {
+                    "a2_000002": mk_rcpt("rc_a2", 30, 35, 36),
+                },
+                task_state="cancelled",
+            ),
+        )
+        rc, st_can = self.run_dispatch("stats", "--ledger", l_can, "--ledger", l_b, "--cutoff-utc", iso_at(40))
+        self.assertEqual(rc, 0, st_can)
+        self.assertEqual(st_can["ledgers"]["overall"]["accepted_count"], 2)
+        gr_can = st_can["ledgers"]["group_rounds"][0]
+        self.assertEqual(gr_can["per_send_accepted"], 2)
+        self.assertEqual(gr_can["required_lanes_latest_accepted"], 1)
+        self.assertFalse(gr_can["quorum_complete"])
+        self.assertEqual(gr_can["completion_status"], "quorum_unresolved")
+        self.assertIn("latest_cancelled:dot", gr_can["unresolved_reasons"])
+
+        # 7. Reversed segment timestamps flagged without clamping + invalid cutoff rejected
+        l_rev = self.write_json(
+            "v2_rev.json",
+            make_ledger(
+                "fix_rev",
+                "grok",
+                GROK_EMAIL,
+                {"b1_000001": mk_sent("b1_000001", "mr_b1", "grok", GROK_EMAIL, "fix_rev", 1, 10, 5)},
+                {"b1_000001": mk_rcpt("rr_b1", 3, 2, 1)},
+            ),
+        )
+        rc, st_rev = self.run_dispatch("stats", "--ledger", l_rev)
+        self.assertEqual(rc, 0, st_rev)
+        segs = st_rev["ledgers"]["overall"]["segments"]
+        for sname in ("initiation_to_sent", "sent_to_inbox", "inbox_to_observation", "observation_to_acceptance"):
+            self.assertEqual(segs[sname]["known_count"], 0, sname)
+            self.assertEqual(segs[sname]["anomaly_count"], 1, sname)
+            self.assertIsNone(segs[sname]["median_seconds"], sname)
+
+        rc, bad_cut = self.run_dispatch("stats", "--ledger", l_b, "--cutoff-utc", "not-a-timestamp")
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid --cutoff-utc", bad_cut["errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
