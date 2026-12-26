@@ -15,11 +15,20 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  AGY_READ_ONLY_GIT_MAX_TOKENS,
+  AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS,
+  AGY_READ_ONLY_GIT_SUBCOMMANDS,
+  AGY_READ_ONLY_GIT_UNSAFE_POSITIONAL_REGEX,
   AGY_READ_ONLY_SETTINGS,
   AGY_UNRESTRICTED_SETTINGS,
   DEFAULT_REPORT_PLACEHOLDER,
+  GIT_ENV_OVERRIDE_BLOCKLIST,
+  buildAgyReadOnlyGitSettings,
   buildCliCommand,
+  buildFlagComplementRegex,
+  buildWordComplementRegex,
   runCliCommand,
+  verifyAgyReadOnlyGitSupport,
 } from '../skills/agent-dispatch/scripts/local_cli_transport.mts';
 
 const transportScript = fileURLToPath(
@@ -39,7 +48,8 @@ const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
 const scenario = process.env.SCENARIO || 'ok';
 const id = '${SESSION_ID}';
 if (process.env.RECORD) {
-  fs.appendFileSync(process.env.RECORD, JSON.stringify({ cwd: process.cwd(), args }) + '\\n');
+  const gitConfigEnvKeys = Object.keys(process.env).filter((k) => /^GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_\\d+)$/.test(k));
+  fs.appendFileSync(process.env.RECORD, JSON.stringify({ cwd: process.cwd(), args, gitConfigEnvKeys }) + '\\n');
 }
 if (scenario === 'nonzero') process.stderr.write('secret stderr line\\n');
 const body =
@@ -475,4 +485,314 @@ test('standalone CLI send enforces default read-only, strict UUID resume, and re
   assert.equal(blockedCodex.status, 1);
   assert.match(JSON.parse(blockedCodex.stdout).error, /fail-closed/);
   assert.equal(sb.launches().length, launchesBefore);
+});
+
+// Simulates agy's whitespace-tokenized prefix rule matcher for `command(...)` and `command(regex:...)`.
+function matchesAgyCommandRule(rule, commandTokens) {
+  const m = /^command\((.*)\)$/.exec(rule);
+  if (!m) return false;
+  const target = m[1];
+  if (target === '*') return true;
+  if (target.startsWith('regex:')) {
+    const patterns = target.slice('regex:'.length).split(' ');
+    if (commandTokens.length < patterns.length) return false;
+    return patterns.every((pat, i) => new RegExp(`^(?:${pat})$`).test(commandTokens[i]));
+  }
+  const literals = target.split(' ');
+  if (commandTokens.length < literals.length) return false;
+  return literals.every((lit, i) => commandTokens[i] === lit);
+}
+
+function evaluateAgyCommand(settingsJson, commandLine) {
+  const settings = JSON.parse(settingsJson);
+  const tokens = commandLine.trim().split(/\s+/);
+  const deniedBy = settings.permissions.deny.find((r) => matchesAgyCommandRule(r, tokens));
+  if (deniedBy) return { decision: 'deny', rule: deniedBy };
+  const allowedBy = settings.permissions.allow.find((r) => matchesAgyCommandRule(r, tokens));
+  if (allowedBy) return { decision: 'allow', rule: allowedBy };
+  return { decision: 'ask', rule: null };
+}
+
+test('read-only-git complement regexes are RE2-safe and enforce per-subcommand flags, slot bounds, and length cap', () => {
+  const settingsJson = buildAgyReadOnlyGitSettings();
+  const parsed = JSON.parse(settingsJson);
+  assert.equal(parsed.enableTerminalSandbox, true);
+  assert.equal(parsed.allowNonWorkspaceAccess, false);
+  assert.equal(parsed.toolPermission, 'request-review');
+
+  // Verify every generated regex rule avoids lookarounds and backreferences (RE2-compatible)
+  for (const rule of parsed.permissions.deny) {
+    assert.doesNotMatch(rule, /\(\?[=!<]|\\[1-9]/, `non-RE2 construct in rule: ${rule}`);
+  }
+  assert.ok(parsed.permissions.deny.includes('write_file(*)'));
+  assert.ok(parsed.permissions.deny.includes('write_file(/tmp)'));
+  assert.ok(parsed.permissions.deny.includes('write_file(/private/tmp)'));
+  assert.ok(parsed.permissions.deny.includes('unsandboxed(*)'));
+  assert.ok(parsed.permissions.deny.includes('mcp(*)'));
+  assert.ok(parsed.permissions.deny.includes('execute_url(*)'));
+  assert.ok(parsed.permissions.deny.includes('read_url(*)'));
+
+  // Exact word complement checks for subcommands (including prefixes, superstrings, and write commands)
+  const notSubRe = new RegExp(`^(?:${buildWordComplementRegex(AGY_READ_ONLY_GIT_SUBCOMMANDS)})$`);
+  for (const sub of AGY_READ_ONLY_GIT_SUBCOMMANDS) {
+    assert.equal(notSubRe.test(sub), false, `allowed subcommand must not match complement: ${sub}`);
+    if (sub.length > 1) {
+      assert.equal(notSubRe.test(sub.slice(0, -1)), true, `truncated prefix must be denied: ${sub.slice(0, -1)}`);
+    }
+    assert.equal(notSubRe.test(`${sub}x`), true, `superstring must be denied: ${sub}x`);
+  }
+  for (const forbidden of [
+    'commit', 'push', 'pull', 'fetch', 'checkout', 'switch', 'restore', 'reset',
+    'clean', 'add', 'rm', 'mv', 'branch', 'tag', 'stash', 'config', 'remote',
+    'submodule', 'grep', 'format-patch', 'archive', 'worktree', 'reflog', 'hash-object',
+    'ls-files', 'cat-file', '-c', '-C', '--git-dir', '--work-tree', '--no-pager',
+  ]) {
+    assert.equal(notSubRe.test(forbidden), true, `forbidden git subcommand/opt must be denied: ${forbidden}`);
+  }
+
+  // Per-subcommand flag complement checks (catching cross-subcommand short-option hazards)
+  const blameFlagRe = new RegExp(`^(?:${buildFlagComplementRegex(AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS.blame)})$`);
+  assert.equal(blameFlagRe.test('-L'), false);
+  assert.equal(blameFlagRe.test('-S'), true, 'git blame -S <revs-file> must be denied');
+  assert.equal(blameFlagRe.test('--contents'), true);
+  assert.equal(blameFlagRe.test('--ignore-revs-file'), true);
+  assert.equal(blameFlagRe.test('-'), true);
+
+  const diffFlagRe = new RegExp(`^(?:${buildFlagComplementRegex(AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS.diff)})$`);
+  assert.equal(diffFlagRe.test('-S'), false);
+  assert.equal(diffFlagRe.test('--stat'), false);
+  assert.equal(diffFlagRe.test('--output=/tmp/x'), true);
+  assert.equal(diffFlagRe.test('-Oorderfile'), true);
+  assert.equal(diffFlagRe.test('--no-index'), true);
+  assert.equal(diffFlagRe.test('--ext-diff'), true);
+  assert.equal(diffFlagRe.test('-L'), true, 'git diff must not accept -L');
+
+  const statusFlagRe = new RegExp(`^(?:${buildFlagComplementRegex(AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS.status)})$`);
+  assert.equal(statusFlagRe.test('-s'), false);
+  assert.equal(statusFlagRe.test('--porcelain'), false);
+  assert.equal(statusFlagRe.test('--porcelain=v1'), true, 'no = flags allowed');
+  assert.equal(statusFlagRe.test('--stat'), true);
+
+  // Positional path-escape regex
+  const unsafePosRe = new RegExp(`^(?:${AGY_READ_ONLY_GIT_UNSAFE_POSITIONAL_REGEX})$`);
+  for (const okPos of ['HEAD~1..HEAD', 'abc123...def456', 'src/index.ts', 'HEAD:src/index.ts', '1,20:src/index.ts', 'v1.0.0']) {
+    assert.equal(unsafePosRe.test(okPos), false, `safe positional rejected: ${okPos}`);
+  }
+  for (const badPos of ['/etc/hosts', '~/secret', '..', '../outside', 'a/../b', 'a/..', 'HEAD:/etc/passwd', 'HEAD:~/.ssh', 'HEAD:..', '1,5:/etc/passwd', 'file:///etc/hosts']) {
+    assert.equal(unsafePosRe.test(badPos), true, `unsafe positional missed: ${badPos}`);
+  }
+
+  // End-to-end token matcher checks across positive and negative commands (slots 3..8 and >=9 cap)
+  for (const okCmd of [
+    'git status',
+    'git status -s --no-renames',
+    'git diff HEAD~1..HEAD -- src/a.ts',
+    'git diff --stat --cached HEAD',
+    'git log --oneline -n 20 HEAD~5..HEAD -- src/a.ts',
+    'git show --stat HEAD',
+    'git show HEAD:skills/agent-dispatch/SKILL.md',
+    'git rev-parse --verify HEAD',
+    'git merge-base --is-ancestor abc123 def456',
+    'git rev-list --count HEAD~5..HEAD',
+    'git diff-tree --no-commit-id --name-only -r HEAD',
+    'git show-ref --heads --tags',
+    'git blame -L 1,20 src/a.ts',
+  ]) {
+    assert.equal(evaluateAgyCommand(settingsJson, okCmd).decision, 'allow', `expected allow: ${okCmd}`);
+  }
+
+  for (const badCmd of [
+    'cp a.txt /tmp/x',
+    'node -e 1',
+    'pytest',
+    '/usr/bin/git status',
+    'git commit -m evil',
+    'git branch evil',
+    'git -c core.pager=cat status',
+    'git -C /tmp status',
+    'git diff --output=/tmp/x HEAD~1..HEAD',
+    'git diff --stat --output=/tmp/x HEAD~1..HEAD',
+    'git diff --stat --no-renames --no-ext-diff --no-textconv --output=/tmp/x HEAD',
+    'git diff --stat --no-index a.txt b.txt',
+    'git show --stat --ext-diff HEAD',
+    'git blame -S /etc/hosts a.txt',
+    'git blame -L 1,5 -S revs.txt a.txt',
+    'git diff HEAD~1..HEAD /etc/hosts',
+    'git diff HEAD~1..HEAD ../outside',
+    'git show HEAD:/etc/passwd',
+    'git log -L 1,5:/etc/passwd',
+    // >= AGY_READ_ONLY_GIT_MAX_TOKENS + 1 (9 tokens)
+    `git log ${Array(AGY_READ_ONLY_GIT_MAX_TOKENS - 1).fill('--oneline').join(' ')}`,
+  ]) {
+    assert.equal(evaluateAgyCommand(settingsJson, badCmd).decision, 'deny', `expected deny: ${badCmd}`);
+  }
+});
+
+test('read-only-git enforces nonGit exclusion, codex fail-closed, platform/version gate, worktree root, and GIT_* env guards', async (t) => {
+  const sb = makeSandbox(t);
+  sb.setEnv('ok', '1.6.4');
+
+  // buildCliCommand: read-only-git works for agy_cli, rejects nonGit and codex_cli
+  const roGitCmd = buildCliCommand({
+    agent: 'agy_cli',
+    prompt: 'check diff',
+    permissionProfile: 'read-only-git',
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+    resume: SESSION_ID,
+  });
+  assert.ok(roGitCmd.includes('--mode') && roGitCmd.includes('plan') && roGitCmd.includes('--sandbox'));
+  assert.ok(!roGitCmd.includes('--dangerously-skip-permissions'));
+  assert.throws(
+    () => buildCliCommand({ agent: 'agy_cli', prompt: 'x', permissionProfile: 'read-only-git', nonGit: true }),
+    /--non-git/
+  );
+  assert.throws(
+    () => buildCliCommand({ agent: 'codex_cli', prompt: 'x', permissionProfile: 'read-only-git' }),
+    /fail-closed/
+  );
+  assert.throws(
+    () => buildCliCommand({ agent: 'codex_cli', prompt: 'x', permissionProfile: 'read-only-git', resume: SESSION_ID }),
+    /fail-closed/
+  );
+
+  // Unverified platforms fail closed
+  assert.throws(() => verifyAgyReadOnlyGitSupport('linux'), /fail-closed/);
+  assert.throws(() => verifyAgyReadOnlyGitSupport('win32'), /fail-closed/);
+
+  // Create a real git repository root + subdirectory inside sandbox
+  const gitRoot = join(sb.dir, 'git-repo');
+  const gitSub = join(gitRoot, 'nested');
+  mkdirSync(gitSub, { recursive: true });
+  const initRes = spawnSync('git', ['init', '-q'], { cwd: gitRoot, encoding: 'utf8' });
+  assert.equal(initRes.status, 0, initRes.stderr);
+
+  // Non-git directory MUST fail closed with zero launches
+  await assert.rejects(
+    () => runCliCommand({ agent: 'agy_cli', prompt: 'x', permissionProfile: 'read-only-git', cwd: sb.workDir }),
+    /Git 工作树根目录/
+  );
+  // Subdirectory of a git repo MUST fail closed (prevents reading parent repo) with zero launches
+  await assert.rejects(
+    () => runCliCommand({ agent: 'agy_cli', prompt: 'x', permissionProfile: 'read-only-git', cwd: gitSub }),
+    /禁止从子目录误读父仓/
+  );
+  assert.deepEqual(sb.launches(), []);
+
+  // expectedCommand profile mismatch (read-only vs read-only-git) MUST fail closed
+  const roCmd = buildCliCommand({ agent: 'agy_cli', prompt: 'x', permissionProfile: 'read-only' });
+  await assert.rejects(
+    () =>
+      runCliCommand({
+        agent: 'agy_cli',
+        prompt: 'x',
+        permissionProfile: 'read-only-git',
+        cwd: gitRoot,
+        expectedCommand: roCmd,
+      }),
+    /不一致/
+  );
+  assert.deepEqual(sb.launches(), []);
+
+  // Any GIT_* override env var MUST fail closed with zero launches
+  for (const envKey of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_EXTERNAL_DIFF', 'GIT_CONFIG_PARAMETERS', 'GIT_EXEC_PATH']) {
+    assert.ok(GIT_ENV_OVERRIDE_BLOCKLIST.includes(envKey));
+    const prev = process.env[envKey];
+    process.env[envKey] = '/tmp/override-test';
+    try {
+      await assert.rejects(
+        () => runCliCommand({ agent: 'agy_cli', prompt: 'x', permissionProfile: 'read-only-git', cwd: gitRoot }),
+        /环境变量/
+      );
+    } finally {
+      if (prev === undefined) delete process.env[envKey];
+      else process.env[envKey] = prev;
+    }
+  }
+  assert.deepEqual(sb.launches(), []);
+
+  // Unverified agy version MUST fail closed with zero launches
+  sb.setEnv('ok', '2.0.0-unverified');
+  await assert.rejects(
+    () => runCliCommand({ agent: 'agy_cli', prompt: 'x', permissionProfile: 'read-only-git', cwd: gitRoot }),
+    /fail-closed/
+  );
+  assert.deepEqual(sb.launches(), []);
+
+  // Valid darwin + agy 1.6.4 + real git root succeeds (fresh & resume), strips
+  // GIT_CONFIG_COUNT/KEY/VALUE from child env, and enforces 0600 report
+  if (process.platform === 'darwin') {
+    sb.setEnv('ok', '1.6.4');
+    const prevCount = process.env.GIT_CONFIG_COUNT;
+    const prevKey = process.env.GIT_CONFIG_KEY_0;
+    const prevVal = process.env.GIT_CONFIG_VALUE_0;
+    process.env.GIT_CONFIG_COUNT = '1';
+    process.env.GIT_CONFIG_KEY_0 = 'diff.external';
+    process.env.GIT_CONFIG_VALUE_0 = '/bin/echo';
+    try {
+      const rFresh = await runCliCommand({
+        agent: 'agy_cli',
+        prompt: 'inspect git',
+        permissionProfile: 'read-only-git',
+        cwd: gitRoot,
+      });
+      assert.equal(rFresh.ok, true);
+      assert.equal(rFresh.cliVersion, '1.6.4');
+      assert.equal(lstatSync(rFresh.reportPath).mode & 0o777, 0o600);
+      assert.deepEqual(sb.launches().at(-1).gitConfigEnvKeys, [], 'child agy must not inherit GIT_CONFIG_COUNT/KEY/VALUE');
+    } finally {
+      if (prevCount === undefined) delete process.env.GIT_CONFIG_COUNT;
+      else process.env.GIT_CONFIG_COUNT = prevCount;
+      if (prevKey === undefined) delete process.env.GIT_CONFIG_KEY_0;
+      else process.env.GIT_CONFIG_KEY_0 = prevKey;
+      if (prevVal === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+      else process.env.GIT_CONFIG_VALUE_0 = prevVal;
+    }
+
+    const rResume = await runCliCommand({
+      agent: 'agy_cli',
+      prompt: 'follow up git',
+      permissionProfile: 'read-only-git',
+      resume: SESSION_ID,
+      cwd: gitRoot,
+    });
+    assert.equal(rResume.ok, true);
+    assert.equal(rResume.session, SESSION_ID);
+
+    // Standalone CLI send --permission read-only-git succeeds on git root, fails on non-git dir
+    const promptFile = join(sb.dir, 'prompt-git.txt');
+    writeFileSync(promptFile, 'Inspect git diff safely.');
+    const env = {
+      ...process.env,
+      PATH: `${sb.binDir}:${process.env.PATH}`,
+      RECORD: sb.recordFile,
+      SCENARIO: 'ok',
+      AGY_STUB_VERSION: '1.6.4',
+    };
+    const okSend = spawnSync(
+      process.execPath,
+      [
+        '--experimental-strip-types', transportScript, 'send',
+        '--to', 'agy_cli', '--cwd', gitRoot, '--prompt-file', promptFile,
+        '--permission', 'read-only-git',
+      ],
+      { env, encoding: 'utf8', timeout: 10000 }
+    );
+    assert.equal(okSend.status, 0, okSend.stdout + okSend.stderr);
+    const evs = okSend.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(evs[1].permission, 'read-only-git');
+    assert.equal(evs[1].cliVersion, '1.6.4');
+
+    const failNonGitSend = spawnSync(
+      process.execPath,
+      [
+        '--experimental-strip-types', transportScript, 'send',
+        '--to', 'agy_cli', '--cwd', sb.workDir, '--prompt-file', promptFile,
+        '--permission', 'read-only-git',
+      ],
+      { env, encoding: 'utf8', timeout: 10000 }
+    );
+    assert.equal(failNonGitSend.status, 1);
+    assert.match(JSON.parse(failNonGitSend.stdout).error, /Git 工作树根目录/);
+  }
 });

@@ -29,7 +29,7 @@ Protocol `from` and `to` always use canonical underscore IDs (`^[a-z0-9_]{1,32}$
   - `grok` (`grok_bot`, `grok-bot`, `/to-grok`) -> `references/agents/grok.md` (`active` receiver, outbound drafts only, owner clicks Send for each message)
   - `duet` (`claude_duet`, `claude-duet`, `/to-duet`) -> `references/agents/duet.md` (`planned`)
 - **Host-local synchronous CLI peers (`host-local CLI only`, skip on cloud hosts)**:
-  - `agy_cli` / `codex_cli` -> `references/agents/local-cli.md` + `scripts/local_cli_transport.mts` (`active`; native flags + JSONL + UUID resume, no 9-field envelope, `read-only` default with fail-closed enforcement on unverified profiles)
+  - `agy_cli` / `codex_cli` -> `references/agents/local-cli.md` + `scripts/local_cli_transport.mts` (`active`; native flags + JSONL + UUID resume, no 9-field envelope, `read-only` default, explicit opt-in `read-only-git` for trusted Git worktree roots on verified `agy_cli`, fail-closed enforcement on unverified profiles)
 - New adapter template -> `references/agents/_template.md`
 - Shared protocol gates, initiator review contract & trigger/poller templates -> `references/inbound-triggers.md`
 - Envelopes & payloads -> `assets/templates/envelope-email-plain.txt`, `assets/templates/envelope-file-drop.md`, `assets/templates/task-payloads.md`

@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 export type LocalCliAgent = 'agy_cli' | 'codex_cli';
-export type PermissionProfile = 'read-only' | 'unrestricted';
+export type PermissionProfile = 'read-only' | 'read-only-git' | 'unrestricted';
 
 export type BuildCommandOptions = {
   agent: LocalCliAgent;
@@ -83,6 +83,147 @@ export const RE_NATIVE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // of a previously unrestricted session) are permitted in read-only mode.
 export const VERIFIED_AGY_READ_ONLY_VERSIONS = new Set(['1.6.4']);
 
+// read-only-git depends on OS terminal sandboxing (Seatbelt write denial) and
+// empirically verified per-slot regex enforcement, so it is gated by both
+// platform and agy version.
+export const VERIFIED_AGY_READ_ONLY_GIT_PLATFORMS = new Set<NodeJS.Platform>(['darwin']);
+export const VERIFIED_AGY_READ_ONLY_GIT_VERSIONS = new Set(['1.6.4']);
+
+// Hard upper bound on whitespace-separated tokens for `git <subcmd> [args...]`.
+// Any command with >= AGY_READ_ONLY_GIT_MAX_TOKENS + 1 tokens is explicitly denied.
+export const AGY_READ_ONLY_GIT_MAX_TOKENS = 8;
+
+// Per-subcommand positive flag allowlist (no `=` flags; avoids cross-subcommand
+// short-option hazards such as `git blame -S <revs-file>`).
+export const AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS = {
+  status: ['--short', '-s', '--porcelain', '--no-renames', '--'],
+  diff: [
+    '--stat',
+    '--shortstat',
+    '--numstat',
+    '--name-only',
+    '--name-status',
+    '--cached',
+    '--staged',
+    '--patch',
+    '-p',
+    '--no-patch',
+    '-s',
+    '-S',
+    '-G',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-renames',
+    '--',
+  ],
+  log: [
+    '-n',
+    '--oneline',
+    '--stat',
+    '--shortstat',
+    '--numstat',
+    '--name-only',
+    '--name-status',
+    '--patch',
+    '-p',
+    '--no-patch',
+    '-s',
+    '--no-merges',
+    '--first-parent',
+    '--reverse',
+    '-S',
+    '-G',
+    '-L',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-renames',
+    '--',
+  ],
+  show: [
+    '--stat',
+    '--shortstat',
+    '--numstat',
+    '--name-only',
+    '--name-status',
+    '--oneline',
+    '--patch',
+    '-p',
+    '--no-patch',
+    '-s',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-renames',
+    '--',
+  ],
+  'rev-parse': ['--verify', '--abbrev-ref', '--short', '--show-toplevel', '--'],
+  'merge-base': ['--is-ancestor', '--all', '--'],
+  'rev-list': ['-n', '--count', '--first-parent', '--no-merges', '--reverse', '--oneline', '--'],
+  'diff-tree': [
+    '--no-commit-id',
+    '-r',
+    '--root',
+    '--stat',
+    '--shortstat',
+    '--numstat',
+    '--name-only',
+    '--name-status',
+    '--patch',
+    '-p',
+    '--no-patch',
+    '-s',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-renames',
+    '--',
+  ],
+  'show-ref': ['--heads', '--branches', '--tags', '--verify', '-s', '--'],
+  blame: ['-L', '-n', '-p', '-s', '--porcelain', '--'],
+} as const;
+
+export type AgyReadOnlyGitSubcommand = keyof typeof AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS;
+export const AGY_READ_ONLY_GIT_SUBCOMMANDS = Object.keys(
+  AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS
+) as readonly AgyReadOnlyGitSubcommand[];
+
+// Rejects absolute paths, home-relative paths, parent-directory traversals, and
+// rev:/abs, rev:~, rev:.. specs while keeping commit ranges (base..target) and
+// repo-relative paths (src/a.ts, HEAD:src/a.ts, 1,20:src/a.ts).
+export const AGY_READ_ONLY_GIT_UNSAFE_POSITIONAL_REGEX =
+  '(/.*|~.*|\\.\\.|.*\\.\\./.*|.*/\\.\\.|.*:/.*|.*:~.*|.*:\\.\\.)';
+
+// Environment variables that can redirect repository boundaries or inject Git
+// configuration / external command execution. Checked fail-closed on parent env.
+// Note: host runtimes such as Codex CLI inject GIT_CONFIG_COUNT / GIT_CONFIG_KEY_* /
+// GIT_CONFIG_VALUE_* for HTTPS credential helpers; those are stripped from the child
+// environment in read-only-git rather than failing parent invocation.
+export const GIT_ENV_OVERRIDE_BLOCKLIST = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_EXEC_PATH',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_SSH_COMMAND',
+] as const;
+
+const RE_GIT_INDEXED_CONFIG_ENV = /^GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_\d+)$/;
+
+function buildSanitizedReadOnlyGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (RE_GIT_INDEXED_CONFIG_ENV.test(key)) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
 export const AGY_READ_ONLY_SETTINGS = JSON.stringify({
   enableTerminalSandbox: true,
   allowNonWorkspaceAccess: false,
@@ -103,6 +244,133 @@ export const AGY_UNRESTRICTED_SETTINGS = JSON.stringify({
   allowNonWorkspaceAccess: true,
 });
 
+function escapeRegexLiteral(ch: string): string {
+  return ch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function escapeCharClassChar(ch: string): string {
+  return ch.replace(/[\\\]^-]/gu, '\\$&');
+}
+
+type TrieNode = {
+  terminal?: boolean;
+  children: Map<string, TrieNode>;
+};
+
+// Deterministically builds an RE2-compatible regex matching any non-empty token
+// strictly NOT in `words` (uses only char classes, alternation, grouping, `?`, `.+`, `.*`).
+export function buildWordComplementRegex(words: readonly string[]): string {
+  if (words.length === 0) return '.+';
+  const root: TrieNode = { children: new Map() };
+  for (const word of words) {
+    check(word.length > 0, 'complement regex word cannot be empty');
+    let node = root;
+    for (const ch of word) {
+      let next = node.children.get(ch);
+      if (!next) {
+        next = { children: new Map() };
+        node.children.set(ch, next);
+      }
+      node = next;
+    }
+    node.terminal = true;
+  }
+
+  function render(node: TrieNode): string {
+    const chars = [...node.children.keys()].sort();
+    if (chars.length === 0) return '.+';
+    const alts: string[] = [];
+    const cls = chars.map(escapeCharClassChar).join('');
+    alts.push(`[^${cls}].*`);
+    for (const ch of chars) {
+      const child = node.children.get(ch)!;
+      const lit = escapeRegexLiteral(ch);
+      const sub = render(child);
+      if (child.terminal) {
+        alts.push(`${lit}(${sub})`);
+      } else {
+        alts.push(`${lit}(${sub})?`);
+      }
+    }
+    return alts.join('|');
+  }
+
+  return `(${render(root)})`;
+}
+
+// Matches bare `-` and any `-...` flag token strictly NOT in `safeFlags`.
+export function buildFlagComplementRegex(safeFlags: readonly string[]): string {
+  const suffixes = safeFlags.map((flag) => {
+    check(flag.startsWith('-') && flag.length >= 2, `invalid safe git flag: ${flag}`);
+    return flag.slice(1);
+  });
+  return `(-|-${buildWordComplementRegex(suffixes)})`;
+}
+
+function collectReadOnlyGitDeniedWriteDirs(extraDirs?: readonly string[]): string[] {
+  const dirs = new Set<string>(['/tmp', '/private/tmp']);
+  const rawTmp = tmpdir().replace(/\/+$/u, '');
+  if (rawTmp && rawTmp !== '/') {
+    dirs.add(rawTmp);
+    try {
+      const realTmp = realpathSync(rawTmp).replace(/\/+$/u, '');
+      if (realTmp && realTmp !== '/') dirs.add(realTmp);
+    } catch {
+      // Fall back to /tmp and /private/tmp if tmpdir cannot be resolved.
+    }
+  }
+  if (extraDirs) {
+    for (const dir of extraDirs) {
+      const norm = dir.replace(/\/+$/u, '');
+      if (norm && norm !== '/') dirs.add(norm);
+    }
+  }
+  return [...dirs];
+}
+
+export function buildAgyReadOnlyGitSettings(options?: { extraDeniedWriteDirs?: readonly string[] }): string {
+  const notGit = buildWordComplementRegex(['git']);
+  const notSub = buildWordComplementRegex(AGY_READ_ONLY_GIT_SUBCOMMANDS);
+  const lengthCapPrefix = ['git', ...Array(AGY_READ_ONLY_GIT_MAX_TOKENS).fill('.*')].join(' ');
+
+  const deny: string[] = [
+    'write_file(*)',
+    ...collectReadOnlyGitDeniedWriteDirs(options?.extraDeniedWriteDirs).map((dir) => `write_file(${dir})`),
+    'unsandboxed(*)',
+    'mcp(*)',
+    'execute_url(*)',
+    'read_url(*)',
+    `command(regex:${notGit})`,
+    `command(regex:git ${notSub})`,
+    `command(regex:${lengthCapPrefix})`,
+  ];
+
+  // Positional path-escape denial across argument slots 3..MAX_TOKENS.
+  for (let slot = 3; slot <= AGY_READ_ONLY_GIT_MAX_TOKENS; slot++) {
+    const prefix = ['git', ...Array(slot - 2).fill('.*')].join(' ');
+    deny.push(`command(regex:${prefix} ${AGY_READ_ONLY_GIT_UNSAFE_POSITIONAL_REGEX})`);
+  }
+
+  // Per-subcommand positive flag allowlist complement across argument slots 3..MAX_TOKENS.
+  for (const subcmd of AGY_READ_ONLY_GIT_SUBCOMMANDS) {
+    const badFlag = buildFlagComplementRegex(AGY_READ_ONLY_GIT_SUBCOMMAND_FLAGS[subcmd]);
+    for (let slot = 3; slot <= AGY_READ_ONLY_GIT_MAX_TOKENS; slot++) {
+      const prefix = ['git', subcmd, ...Array(slot - 3).fill('.*')].join(' ');
+      deny.push(`command(regex:${prefix} ${badFlag})`);
+    }
+  }
+
+  return JSON.stringify({
+    enableTerminalSandbox: true,
+    allowNonWorkspaceAccess: false,
+    toolPermission: 'request-review',
+    permissions: {
+      allow: AGY_READ_ONLY_GIT_SUBCOMMANDS.map((subcmd) => `command(git ${subcmd})`),
+      deny,
+    },
+  });
+}
+
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
 }
@@ -120,7 +388,7 @@ function checkOptionalUuid(value: string | undefined): string | undefined {
   return token;
 }
 
-function verifyAgyReadOnlyVersion(): string {
+function probeAgyVersion(profile: 'read-only' | 'read-only-git'): string {
   let version = '';
   try {
     version = execFileSync('agy', ['--version'], {
@@ -129,13 +397,60 @@ function verifyAgyReadOnlyVersion(): string {
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
   } catch {
-    throw new Error('无法探测本机 agy 版本，read-only 档位 fail-closed 拒绝启动');
+    throw new Error(`无法探测本机 agy 版本，${profile} 档位 fail-closed 拒绝启动`);
   }
+  return version;
+}
+
+function verifyAgyReadOnlyVersion(): string {
+  const version = probeAgyVersion('read-only');
   check(
     VERIFIED_AGY_READ_ONLY_VERSIONS.has(version),
     `本机 agy 版本 ${version || '<unknown>'} 尚未通过 read-only 对抗写入拦截实测（已验证版本：${[...VERIFIED_AGY_READ_ONLY_VERSIONS].join(', ')}），fail-closed 拒绝启动`
   );
   return version;
+}
+
+export function verifyAgyReadOnlyGitSupport(platform: NodeJS.Platform = process.platform): string {
+  check(
+    VERIFIED_AGY_READ_ONLY_GIT_PLATFORMS.has(platform),
+    `当前平台 ${platform} 尚未通过 read-only-git OS 沙箱与参数拦截实测（已验证平台：${[...VERIFIED_AGY_READ_ONLY_GIT_PLATFORMS].join(', ')}），fail-closed 拒绝启动`
+  );
+  const version = probeAgyVersion('read-only-git');
+  check(
+    VERIFIED_AGY_READ_ONLY_GIT_VERSIONS.has(version),
+    `本机 agy 版本 ${version || '<unknown>'} 尚未通过 read-only-git 对抗实测（已验证版本：${[...VERIFIED_AGY_READ_ONLY_GIT_VERSIONS].join(', ')}），fail-closed 拒绝启动`
+  );
+  return version;
+}
+
+function verifyReadOnlyGitWorktreeAndEnv(cwd: string): NodeJS.ProcessEnv {
+  const activeOverrides = GIT_ENV_OVERRIDE_BLOCKLIST.filter((key) => {
+    const val = process.env[key];
+    return typeof val === 'string' && val.length > 0;
+  });
+  check(
+    activeOverrides.length === 0,
+    `检测到覆盖 Git 仓库或执行配置的环境变量（${activeOverrides.join(', ')}），read-only-git fail-closed 拒绝启动`
+  );
+  const childEnv = buildSanitizedReadOnlyGitEnv(process.env);
+  const realCwd = realpathSync(cwd);
+  let toplevel = '';
+  try {
+    toplevel = execFileSync('git', ['--no-optional-locks', '-C', realCwd, 'rev-parse', '--show-toplevel'], {
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).replace(/\r?\n$/u, '');
+  } catch {
+    throw new Error(`read-only-git 仅限真实 Git 工作树根目录运行，无法确认仓库边界：${cwd}`);
+  }
+  check(
+    toplevel.length > 0 && realpathSync(toplevel) === realCwd,
+    `read-only-git 必须从实际 Git 工作树根目录运行，禁止从子目录误读父仓：${cwd}`
+  );
+  return childEnv;
 }
 
 function writePrivateReport(reportPath: string, content: string): void {
@@ -200,9 +515,10 @@ export function buildCliCommand(options: BuildCommandOptions): string[] {
 
   const profile: PermissionProfile = options.permissionProfile ?? 'read-only';
   check(
-    profile === 'read-only' || profile === 'unrestricted',
+    profile === 'read-only' || profile === 'read-only-git' || profile === 'unrestricted',
     `不支持的权限档位：${String(profile)}`
   );
+  check(!(profile === 'read-only-git' && nonGit), 'read-only-git 档位不能与 --non-git 同时使用');
 
   const model = checkOptionalToken(options.model, 'model');
   const effort = checkOptionalToken(options.effort, 'effort');
@@ -210,7 +526,7 @@ export function buildCliCommand(options: BuildCommandOptions): string[] {
   const placeholder = checkOptionalToken(options.reportPlaceholder, 'reportPlaceholder') ?? DEFAULT_REPORT_PLACEHOLDER;
 
   if (agent === 'agy_cli') {
-    if (profile === 'read-only') {
+    if (profile === 'read-only' || profile === 'read-only-git') {
       return [
         'agy',
         ...(resume ? ['--conversation', resume] : []),
@@ -220,7 +536,7 @@ export function buildCliCommand(options: BuildCommandOptions): string[] {
         'plan',
         '--sandbox',
         '--settings',
-        AGY_READ_ONLY_SETTINGS,
+        profile === 'read-only' ? AGY_READ_ONLY_SETTINGS : buildAgyReadOnlyGitSettings(),
         '--output-format',
         'stream-json',
         '-p',
@@ -245,12 +561,12 @@ export function buildCliCommand(options: BuildCommandOptions): string[] {
     ];
   }
 
-  // codex_cli: fail closed on read-only until live adversarial write-denial
-  // verification succeeds for both fresh and resumed sessions (including resuming
-  // a previously unrestricted session).
-  if (profile === 'read-only') {
+  // codex_cli: fail closed on read-only / read-only-git until live adversarial
+  // write-denial verification succeeds for both fresh and resumed sessions
+  // (including resuming a previously unrestricted session).
+  if (profile === 'read-only' || profile === 'read-only-git') {
     throw new Error(
-      'codex_cli read-only 档位已 fail-closed 禁用：尚未完成新建与续接（含续接原 unrestricted 会话）的真实对抗写入拦截实测，禁止假定只读生效'
+      `codex_cli ${profile} 档位已 fail-closed 禁用：尚未完成新建与续接（含续接原 unrestricted 会话）的真实对抗写入拦截实测，禁止假定只读生效`
     );
   }
 
@@ -291,8 +607,12 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
   }
 
   let cliVersion: string | null = null;
+  let spawnEnv: NodeJS.ProcessEnv | undefined;
   if (options.agent === 'agy_cli' && profile === 'read-only') {
     cliVersion = verifyAgyReadOnlyVersion();
+  } else if (options.agent === 'agy_cli' && profile === 'read-only-git') {
+    spawnEnv = verifyReadOnlyGitWorktreeAndEnv(options.cwd);
+    cliVersion = verifyAgyReadOnlyGitSupport();
   }
 
   const placeholder =
@@ -310,7 +630,12 @@ export async function runCliCommand(options: RunCommandOptions): Promise<RunComm
   let spawnError: string | undefined;
   let exitSignal: NodeJS.Signals | null = null;
   // Native CLI stderr may contain request context; suppress stderr and return bounded structured diagnostics only.
-  const child = spawn(cli, args, { cwd: options.cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(cli, args, {
+    cwd: options.cwd,
+    ...(spawnEnv ? { env: spawnEnv } : {}),
+    shell: false,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
   const exit = new Promise<number | null>((resolve) => {
     child.once('error', (error) => {
       spawnError = error.message;
@@ -475,7 +800,7 @@ async function runStandaloneCli(argv: string[]) {
   const [action, ...rest] = argv;
   check(
     action === 'send',
-    '用法：local_cli_transport.mts send --to <agy_cli|codex_cli> --cwd <dir> --prompt-file <path> [--permission read-only|unrestricted] [--model <m>] [--effort <e>] [--resume <uuid>] [--non-git]'
+    '用法：local_cli_transport.mts send --to <agy_cli|codex_cli> --cwd <dir> --prompt-file <path> [--permission read-only|read-only-git|unrestricted] [--model <m>] [--effort <e>] [--resume <uuid>] [--non-git]'
   );
   const str = { type: 'string' } as const;
   const flag = { type: 'boolean' } as const;
@@ -499,7 +824,10 @@ async function runStandaloneCli(argv: string[]) {
   check(v.cwd && v.cwd.trim(), '缺少 --cwd');
   check(v['prompt-file'] && v['prompt-file'].trim(), '缺少 --prompt-file');
   const permission = (v.permission ?? 'read-only') as PermissionProfile;
-  check(permission === 'read-only' || permission === 'unrestricted', '需填写 --permission read-only 或 unrestricted');
+  check(
+    permission === 'read-only' || permission === 'read-only-git' || permission === 'unrestricted',
+    '需填写 --permission read-only、read-only-git 或 unrestricted'
+  );
 
   const prompt = readPromptFile(v['prompt-file']);
   const result = await runCliCommand({
