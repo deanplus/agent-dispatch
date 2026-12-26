@@ -318,6 +318,96 @@ class DispatchToolTests(unittest.TestCase):
     # 1. lint-envelope (F1, F3, formatting, path-leak, Grok <=20 cap)
     # ------------------------------------------------------------------
 
+    def test_manual_codex_directions_and_permissions(self) -> None:
+        subject = f"[DISPATCH][{TASK_SLUG}] Review"
+        for src, dst, kind, expected in [
+            ("codex", "dot", "request", 0), ("dot", "codex", "receipt", 0),
+            ("dot", "codex", "request", 2), ("codex", "dot", "receipt", 2),
+            ("codex", "gemini_app", "request", 2), ("other", "codex", "receipt", 2),
+        ]:
+            receipt = kind == "receipt"
+            body = (make_receipt_body if receipt else make_request_body)(from_agent=src, to_agent=dst)
+            rc, result = self.run_cli("lint-envelope", "--body-file", self.write_text("check.txt", body),
+                                      "--subject", subject + (" [receipt]" if receipt else ""))
+            self.assertEqual(rc, expected, result)
+            if expected == 0:
+                self.assertFalse(result["warnings"])
+
+        args = ["ledger", "init", "--ledger-root", str(self.root / "mail"), "--task-slug", TASK_SLUG,
+                "--task-kind", "review", "--local-agent-id", "codex", "--peer-agent-id", "dot",
+                "--peer-email", PEER_EMAIL, "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+                "--owner-conversation-id"]
+        for opts in ([" "], [" padded"], [CONV_ID, "--source-verified-opt-in"],
+                     [CONV_ID, "--review-mode", "auto-revise"], [CONV_ID, "--enable-conditional-approved-poller-stop"]):
+            self.assertEqual(self.run_cli(*args, *opts)[0], 2)
+        rc, res = self.run_cli(*args, CONV_ID)
+        self.assertEqual(rc, 0, res)
+        rc, error = self.run_cli("ledger", "begin-poller-transition", "--ledger", res["ledger_path"],
+                                 "--owner-conversation-id", CONV_ID, "--state", "pending_mount", "--purpose", "initial_delay")
+        self.assertEqual(rc, 2)
+        self.assertIn("manual codex dispatch cannot mount a poller", error["errors"])
+
+    def test_shared_owner_transition_conflict_and_cleanup(self) -> None:
+        # Seed a real SENT and Stage A, then exercise the shared mutation contract.
+        ledger, _, subject = self.init_and_send_r1()
+        state = json.loads(Path(ledger).read_text())
+        state["require_owner_check"] = True
+        path = Path(self.write_json("shared.json", state))
+
+        def mutate(cmd, *args, expected=0):
+            rc, out = self.run_cli("ledger", cmd, "--ledger", str(path), "--owner-conversation-id", CONV_ID, *args)
+            self.assertEqual(rc, expected, out)
+            return out
+
+        def scan(*ids, closure=False):
+            args = ["verify-receipt", "--ledger", str(path), "--peer-email", PEER_EMAIL, "--search-max", "50",
+                    "--search-json", self.write_json("ids.json", [{"id": i} for i in ids])]
+            for mid in ids:
+                msg = make_receipt_gmail_json(mid, subject + " [receipt]", make_receipt_body())
+                args.extend(["--gmail-json", self.write_json(mid + ".json", msg)])
+            rc, result = self.run_cli(*args, *(["--closure-census"] if closure else []))
+            self.assertEqual(rc, 2 if len(ids) > 1 else 0, result)
+            return self.write_json("scan_" + str(len(ids)) + ("_closure" if closure else "") + ".json", result)
+
+        original = path.read_bytes()
+        for cmd, opts in [
+            ("begin-send", ["--request-id", REQ2, "--reply-policy", "reply-once", "--mode", "followup"]),
+            ("record-send", ["--verify-sent-json", "absent"]),
+            ("begin-poller-transition", ["--state", "pending_mount", "--purpose", "recurring_cron"]),
+            ("commit-poller", ["--action", "failed"]), ("record-receipt", ["--verify-receipt-json", "absent"]),
+            ("begin-closure", ["--notice-state", "skipped_by_user"]), ("record-closure-notice", ["--state", "pending"]),
+            ("finalize-closure", []), ("begin-cancel", []), ("finalize-cancel", []),
+        ]:
+            for owner in ([], ["--owner-conversation-id", "general"]):
+                rc, result = self.run_cli("ledger", cmd, "--ledger", str(path), *opts, *owner)
+                self.assertEqual((rc, result.get("error_code")), (2, "owner_mismatch"), result)
+                self.assertEqual(path.read_bytes(), original)
+
+        mutate("begin-poller-transition", "--state", "pending_mount", "--purpose", "recurring_cron")
+        stale = scan("first")
+        mutate("record-receipt", "--verify-receipt-json", stale, expected=2)
+        mutate("commit-poller", "--action", "mount_not_found")
+        mutate("record-receipt", "--verify-receipt-json", stale, expected=2)
+        clean = scan("first")
+        for trust, auth in [("source_verified", True), ("other", False), ("correlated_only", 1)]:
+            data = json.loads(Path(clean).read_text())
+            for item in [data["sole_receipt"], *data["messages"]]:
+                item.update(source_trust=trust, transport_auth_passed=auth)
+            mutate("record-receipt", "--verify-receipt-json", self.write_json("upgrade.json", data), expected=2)
+        self.assertTrue(mutate("record-receipt", "--verify-receipt-json", clean)["newly_accepted"])
+        mutate("begin-closure", "--notice-state", "skipped_by_user", "--closure-census-json", scan("first", closure=True))
+        mutate("record-receipt", "--verify-receipt-json", clean, expected=2)
+        late = scan("first", "second")
+        mutate("commit-poller", "--action", "killed")
+        mutate("record-receipt", "--verify-receipt-json", late, expected=2)
+        conflict = mutate("record-receipt", "--verify-receipt-json", scan("first", "second"))
+        self.assertTrue(conflict["has_conflict"])
+        self.assertFalse(conflict["newly_accepted"])
+        mutate("finalize-closure", expected=2)
+        mutate("begin-cancel")
+        self.assertTrue(mutate("finalize-cancel")["has_conflict_preserved"])
+        self.assertEqual(json.loads(Path(ledger).read_text())["task_state"], "active")
+
     def test_lint_envelope_positive_and_negative(self) -> None:
         subj = f"[DISPATCH][{TASK_SLUG}] Plan review"
         ok_body = self.write_text("ok_req.txt", make_request_body())
@@ -2475,6 +2565,7 @@ class DispatchToolTests(unittest.TestCase):
         vr_empty_p = self.write_json("vr_empty.json", vr_empty)
         rc, rr_e1 = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_empty_p, "--poll-id", "poll_1")
         self.assertEqual(rc, 0, rr_e1)
+        self.assertFalse(rr_e1["newly_accepted"])
         rc, rr_e2 = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_empty_p, "--poll-id", "poll_1")
         self.assertEqual(rc, 0, rr_e2)
         self.assertEqual(rr_e2["receipt"]["empty_poll_count"], 1)
@@ -2541,6 +2632,7 @@ class DispatchToolTests(unittest.TestCase):
         rc, held = self.run_cli("ledger", "record-receipt", "--ledger", ledger,
                                 "--verify-receipt-json", self.write_json("mix_vr.json", mixed))
         self.assertEqual(rc, 0, held)
+        self.assertFalse(held["newly_accepted"])
         self.assertEqual(held["status"], "deferred")
         self.assertIsNone(held["receipt"]["accepted_message_id"])
         self.assertNotIn("acceptance_proof", held["receipt"])
@@ -2586,6 +2678,25 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(ar1["review_verdict"], "approved")
         self.assertNotIn("peer_email", ar1)
         self.assertNotIn("owner_email", ar1)
+
+        # Even a consistent edited snapshot cannot create a missing trusted opt-in.
+        forged = json.loads(Path(ledger).read_text())
+        raw = json.loads(Path(vr1_p).read_text())
+        entry = forged["receipts"][REQ1]
+        proof = entry["acceptance_proof"]
+        for item in [entry, proof, raw["sole_receipt"], *raw["messages"]]:
+            item["source_trust"] = "source_verified"
+        proof["verify_receipt_canonical_sha256"] = hashlib.sha256(
+            json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        ).hexdigest()
+        rc, bad_proof = self.run_cli(
+            "accepted-receipt", "--ledger", self.write_json("forged.json", forged),
+            "--verify-receipt-json", self.write_json("forged_vr.json", raw),
+            "--body-file", str(out_r1), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("receipt trust is inconsistent with ledger authorization or authentication", bad_proof["errors"])
 
         # Subsequent duplicate/empty poll does NOT overwrite first acceptance_proof or timestamps
         rc, _ = self.run_cli(
@@ -2853,7 +2964,7 @@ class DispatchToolTests(unittest.TestCase):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             rc_w, out_w = self.run_cli(
-                "ledger", "begin-send", "--ledger", str(dot_ledger), "--request-id", REQ1,
+                "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", str(dot_ledger), "--request-id", REQ1,
                 "--mode", "new", "--reply-policy", "reply-once",
             )
             self.assertEqual(rc_w, 3, out_w)
@@ -2868,7 +2979,7 @@ class DispatchToolTests(unittest.TestCase):
             rc_r2, out_r2 = self.run_cli("ledger", "show", "--ledger", str(dot_ledger))
             self.assertEqual(rc_r2, 0, out_r2)
             rc_w2, out_w2 = self.run_cli(
-                "ledger", "begin-send", "--ledger", str(dot_ledger), "--request-id", REQ1,
+                "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", str(dot_ledger), "--request-id", REQ1,
                 "--mode", "new", "--reply-policy", "reply-once",
             )
             self.assertEqual(rc_w2, 3, out_w2)
@@ -2924,7 +3035,7 @@ class DispatchToolTests(unittest.TestCase):
         p1 = subprocess.Popen(
             [
                 sys.executable, "-c", race_script, str(rdy1), str(go_same),
-                sys.executable, str(TOOL), "ledger", "begin-send", "--ledger", str(dot_ledger),
+                sys.executable, str(TOOL), "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", str(dot_ledger),
                 "--request-id", "race_a_111111", "--mode", "new", "--reply-policy", "reply-once",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -2932,7 +3043,7 @@ class DispatchToolTests(unittest.TestCase):
         p2 = subprocess.Popen(
             [
                 sys.executable, "-c", race_script, str(rdy2), str(go_same),
-                sys.executable, str(TOOL), "ledger", "begin-send", "--ledger", str(dot_ledger),
+                sys.executable, str(TOOL), "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", str(dot_ledger),
                 "--request-id", "race_b_222222", "--mode", "new", "--reply-policy", "reply-once",
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -2953,7 +3064,7 @@ class DispatchToolTests(unittest.TestCase):
         # Control: two separate ledgers (dot already has pending, grok gets its own concurrently) both preserved
         grok_ledger = Path(init_grok["ledger_path"])
         rc_g, _ = self.run_cli(
-            "ledger", "begin-send", "--ledger", str(grok_ledger),
+            "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", str(grok_ledger),
             "--request-id", "grok_r1_333333", "--mode", "new", "--reply-policy", "reply-once",
         )
         self.assertEqual(rc_g, 0)

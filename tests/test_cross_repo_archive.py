@@ -155,6 +155,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         rcpt_msg_id: str,
         rcpt_ms: int,
         verdict_line: str,
+        local: str = "antigravity",
         prev_search_ids: list[str] | None = None,
         initiated_at: str = "2026-12-25T16:00:00Z",
         observed_at: str = "2026-12-25T16:04:00Z",
@@ -165,7 +166,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         if not Path(ledger).exists():
             rc, init_out = self.run_dispatch(
                 "ledger", "init", "--ledger-root", str(ledger_root), "--task-slug", slug, "--task-kind", "review",
-                "--owner-conversation-id", CONV_ID, "--peer-agent-id", peer_agent, "--peer-email", peer_email,
+                "--local-agent-id", local, "--owner-conversation-id", CONV_ID, "--peer-agent-id", peer_agent, "--peer-email", peer_email,
                 "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
             )
             self.assertEqual(rc, 0, init_out)
@@ -177,14 +178,14 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         )
         subj = f"[DISPATCH][{slug}] Review {phase} R{round_num}"
         r_subj = f"{subj} [receipt]"
-        req_body = make_request_body(slug=slug, request_id=req_id, to_agent=peer_agent, mode=mode, prose=f"{binding_line}\nInspect target.")
+        req_body = make_request_body(from_agent=local, slug=slug, request_id=req_id, to_agent=peer_agent, mode=mode, prose=f"{binding_line}\nInspect target.")
         req_file = self.write_text(f"{req_id}_req.txt", req_body)
         rc, lint = self.run_dispatch("lint-envelope", "--body-file", req_file, "--subject", subj, "--target-peer", peer_agent, "--require-review-binding")
         self.assertEqual(rc, 0, lint)
         req_sha = lint["body_sha256"]
 
         rc, bs = self.run_dispatch(
-            "ledger", "begin-send", "--ledger", ledger, "--request-id", req_id, "--mode", mode,
+            "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", ledger, "--request-id", req_id, "--mode", mode,
             "--reply-policy", "reply-once", "--expected-body-sha256", req_sha, "--initiated-at", initiated_at,
         )
         self.assertEqual(rc, 0, bs)
@@ -195,17 +196,17 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             "verify-sent", "--gmail-json", self.write_json(f"{sent_msg_id}.json", sent_msg),
             "--expected-from-email", OWNER_EMAIL, "--expected-to-email", peer_email,
             "--expected-subject", subj, "--expected-task-slug", slug, "--expected-request-id", req_id,
-            "--expected-from", "antigravity", "--expected-to", peer_agent, "--expected-mode", mode,
+            "--expected-from", local, "--expected-to", peer_agent, "--expected-mode", mode,
             "--expected-reply-policy", "reply-once", "--expected-body-sha256", req_sha,
         )
         self.assertEqual(rc, 0, vs)
-        rc, rs = self.run_dispatch("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json(f"vs_{sent_msg_id}.json", vs))
+        rc, rs = self.run_dispatch("ledger", "record-send", "--owner-conversation-id", CONV_ID, "--ledger", ledger, "--verify-sent-json", self.write_json(f"vs_{sent_msg_id}.json", vs))
         self.assertEqual(rc, 0, rs)
 
         domain = peer_email.rsplit("@", 1)[1]
         rcpt_id_short = f"{peer_agent[0]}_rcpt_{round_num}"
         rcpt_body = make_receipt_body(
-            slug=slug, request_id=rcpt_id_short, in_reply_to=req_id, from_agent=peer_agent,
+            slug=slug, request_id=rcpt_id_short, in_reply_to=req_id, from_agent=peer_agent, to_agent=local,
             verdict_line=verdict_line,
         )
         rcpt_msg = make_receipt_gmail_json(
@@ -217,15 +218,27 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         search_json = self.write_json(f"search_{rcpt_msg_id}.json", search_entries)
         exported_body = str(self.scratch / f"exp_{rcpt_msg_id}.txt")
         rc, vr = self.run_dispatch(
-            "verify-receipt", "--ledger", ledger, "--peer-email", peer_email,
+            "verify-receipt", "--local-agent-id", local, "--ledger", ledger, "--peer-email", peer_email,
             "--search-json", search_json, "--search-max", "50", "--gmail-json", rcpt_json,
             "--out-accepted-body", exported_body,
         )
         self.assertEqual(rc, 0, vr)
         self.assertTrue(Path(exported_body).exists())
         vr_json = self.write_json(f"vr_{rcpt_msg_id}.json", vr)
-        rc, rr = self.run_dispatch("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_json, "--observed-at", observed_at)
+        rc, rr = self.run_dispatch("ledger", "record-receipt", "--owner-conversation-id", CONV_ID, "--ledger", ledger, "--verify-receipt-json", vr_json, "--observed-at", observed_at)
         self.assertEqual(rc, 0, rr)
+        self.assertTrue(rr["newly_accepted"])
+        # Two sessions may have seen the same "new" result before either writer committed.
+        for owner, expected in (("general-inbox", 2), (CONV_ID, 0)):
+            rc, replay = self.run_dispatch(
+                "ledger", "record-receipt", "--owner-conversation-id", owner, "--ledger", ledger,
+                "--verify-receipt-json", vr_json,
+            )
+            self.assertEqual(rc, expected, replay)
+            if expected == 0:
+                self.assertFalse(replay["newly_accepted"])
+            else:
+                self.assertEqual(replay["error_code"], "owner_mismatch")
         return {
             "ledger": ledger,
             "vr_json": vr_json,
@@ -266,7 +279,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             subj = f"[DISPATCH][{grok_slug}] Plan R{rnum}"
             rbody = make_request_body(slug=grok_slug, request_id=req_id, to_agent="grok", mode=mode, prose=f"{binding}\nReview.")
             rsha = hashlib.sha256(rbody.encode("utf-8")).hexdigest()
-            rc, _ = self.run_dispatch("ledger", "begin-send", "--ledger", grok_bad_ledger, "--request-id", req_id, "--mode", mode, "--reply-policy", "reply-once", "--expected-body-sha256", rsha)
+            rc, _ = self.run_dispatch("ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", grok_bad_ledger, "--request-id", req_id, "--mode", mode, "--reply-policy", "reply-once", "--expected-body-sha256", rsha)
             self.assertEqual(rc, 0)
             smsg = make_sent_gmail_json(f"gs_{rnum}", subj, rbody, to_hdr=GROK_EMAIL)
             rc, vs = self.run_dispatch(
@@ -277,7 +290,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
                 "--expected-reply-policy", "reply-once", "--expected-body-sha256", rsha,
             )
             self.assertEqual(rc, 0, vs)
-            rc, _ = self.run_dispatch("ledger", "record-send", "--ledger", grok_bad_ledger, "--verify-sent-json", self.write_json(f"gvs_{rnum}.json", vs))
+            rc, _ = self.run_dispatch("ledger", "record-send", "--owner-conversation-id", CONV_ID, "--ledger", grok_bad_ledger, "--verify-sent-json", self.write_json(f"gvs_{rnum}.json", vs))
             self.assertEqual(rc, 0)
 
             merged = (
@@ -321,6 +334,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         # 2. Full real dual-review (same task_slug across dot and grok, out-of-order: grok arrives first, then dot)
         dual_slug = "dual_same_slug"
         grok_lane = self.dispatch_one_lane(
+            local="codex",
             ledger_root=ledger_root, slug=dual_slug, peer_agent="grok", peer_email=GROK_EMAIL,
             req_id="g_p1_111111", mode="new", review_id=review_id, phase="proposal", round_num=1,
             target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
@@ -329,6 +343,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             initiated_at="2026-12-25T16:00:00Z", observed_at="2026-12-25T16:02:30Z",
         )
         dot_lane = self.dispatch_one_lane(
+            local="codex",
             ledger_root=ledger_root, slug=dual_slug, peer_agent="dot", peer_email=PEER_EMAIL,
             req_id="d_p1_222222", mode="new", review_id=review_id, phase="proposal", round_num=1,
             target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
@@ -496,7 +511,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0, l_pend)
         rc, _ = self.run_dispatch(
-            "ledger", "begin-send", "--ledger", l_pend["ledger_path"], "--request-id", "sp_1_444444",
+            "ledger", "begin-send", "--owner-conversation-id", CONV_ID, "--ledger", l_pend["ledger_path"], "--request-id", "sp_1_444444",
             "--mode", "new", "--reply-policy", "reply-once",
         )
         self.assertEqual(rc, 0)

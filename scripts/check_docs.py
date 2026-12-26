@@ -136,7 +136,8 @@ def check_all() -> list[str]:
                 )
 
     # 4. Relative Markdown links resolve on disk
-    for md_path in [REPO_ROOT / "README.md", *skill_dir.rglob("*.md")]:
+    root_docs = [REPO_ROOT / name for name in ("README.md", "CHANGELOG.md", "todo.md")]
+    for md_path in [*root_docs, *skill_dir.rglob("*.md")]:
         content = md_path.read_text(encoding="utf-8")
         for m in RE_MD_LINK.finditer(content):
             href = m.group(1).strip()
@@ -171,7 +172,7 @@ def check_all() -> list[str]:
 
     # 6. Zero leaked absolute home paths in docs/scripts/tests & zero private real Gmail IDs in any repo file
     for scan_path in [
-        REPO_ROOT / "README.md",
+        *root_docs,
         *skill_dir.rglob("*.md"),
         *skill_dir.rglob("*.txt"),
         *skill_dir.rglob("*.mts"),
@@ -186,7 +187,7 @@ def check_all() -> list[str]:
             errors.append(f"absolute home path leaked in {scan_path.relative_to(REPO_ROOT)}")
 
     for code_or_doc in [
-        REPO_ROOT / "README.md",
+        *root_docs,
         *skill_dir.rglob("*"),
         *(REPO_ROOT / "tests").rglob("*.py"),
         *(REPO_ROOT / "tests").rglob("*.mts"),

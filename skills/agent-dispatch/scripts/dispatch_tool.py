@@ -51,7 +51,7 @@ REQUIRED_HEADER_KEYS = (
     "reply_policy",
 )
 REQUIRED_HEADER_SET = set(REQUIRED_HEADER_KEYS)
-KNOWN_AGENTS = {"dot", "gemini_app", "antigravity", "grok", "duet"}
+KNOWN_AGENTS = {"codex", "dot", "gemini_app", "antigravity", "grok", "duet"}
 ARCHIVE_REVIEWER_ROLES = ("codex", "dot", "gemini", "grok")
 ARCHIVE_REVIEWER_ROLE_SET = set(ARCHIVE_REVIEWER_ROLES)
 
@@ -1142,6 +1142,11 @@ def parse_envelope_and_subject(
         dst = headers["to"]
         rp = headers["reply_policy"]
 
+        if "codex" in (src, dst):
+            if not ((kind == "request" and src == "codex" and dst in {"dot", "grok"})
+                    or (kind == "receipt" and dst == "codex" and src in {"dot", "grok"})):
+                errors.append("codex may only initiate requests to dot/grok and receive their receipts")
+
         if kind == "request":
             if irt != "none":
                 errors.append(f"kind=request requires in_reply_to=none, got {irt!r}")
@@ -1897,7 +1902,8 @@ def _run_verify_receipt(
     if ledger is not None:
         if (
             ledger.get("source_verified_opt_in") is True
-            and bool(ledger.get("owner_conversation_id"))
+            and valid_owner(ledger.get("owner_conversation_id"))
+            and local_agent_id != "codex"
             and ledger.get("peer_email", "").lower() == peer_email
             and ledger.get("local_agent_id") == local_agent_id
         ):
@@ -2181,6 +2187,8 @@ def _run_verify_receipt(
             "expected_request_id": target_request_id,
             "poller_task_id": poller.get("poller_task_id"),
             "poller_phase": poller.get("poller_phase"),
+            "poller_transition_state": (ledger.get("poller_transition") or {}).get("state"),
+            "terminal_closure_intent": ledger.get("terminal_closure_intent"),
         }
 
     # Overall ok: true when no fatal evidence/conflict errors and (for closure-census, clean; for single debug, all passed messages valid)
@@ -2277,6 +2285,19 @@ def _build_request_binding_view(
         },
         "receipts": {req_id: (ledger.get("receipts") or {}).get(req_id)},
     }
+
+
+def valid_receipt_trust(ledger: dict[str, Any], receipt: dict[str, Any]) -> bool:
+    trust = receipt.get("source_trust")
+    auth = receipt.get("transport_auth_passed")
+    if "auth_details" in receipt:
+        details = receipt["auth_details"]
+        if not isinstance(details, dict) or details.get("transport_auth_passed") is not auth:
+            return False
+    return type(auth) is bool and (trust == "correlated_only" or (
+        trust == "source_verified" and auth and ledger.get("source_verified_opt_in") is True
+        and valid_owner(ledger.get("owner_conversation_id")) and ledger.get("local_agent_id") != "codex"
+    ))
 
 
 def cmd_accepted_receipt(args: argparse.Namespace) -> None:
@@ -2419,6 +2440,8 @@ def cmd_accepted_receipt(args: argparse.Namespace) -> None:
                     if not isinstance(sole, dict):
                         errs.append("verify-receipt missing sole_receipt")
                     else:
+                        if not all(valid_receipt_trust(ledger, item) for item in (rrec, proof, sole, admitted[0])):
+                            errs.append("receipt trust is inconsistent with ledger authorization or authentication")
                         adm = admitted[0]
                         for field in (
                             "message_id",
@@ -2509,6 +2532,21 @@ def require_ledger(path: str | Path) -> dict[str, Any]:
     return data
 
 
+def valid_owner(owner: Any) -> bool:
+    return isinstance(owner, str) and bool(owner) and owner == owner.strip()
+
+
+def require_owned_ledger(path: Path, args: argparse.Namespace) -> dict[str, Any]:
+    # Cooperative fence under the same exclusive lock as the mutation, not authentication.
+    ledger = require_ledger(path)
+    owner = args.owner_conversation_id
+    if "require_owner_check" in ledger or owner is not None:
+        if not valid_owner(owner) or owner != ledger.get("owner_conversation_id"):
+            emit({"ok": False, "error_code": "owner_mismatch",
+                  "errors": ["supply the initiating session's --owner-conversation-id"]}, 2)
+    return ledger
+
+
 def cmd_ledger_path(args: argparse.Namespace) -> None:
     try:
         path = derive_parallel_ledger_path(
@@ -2531,6 +2569,13 @@ def cmd_ledger_path(args: argparse.Namespace) -> None:
 
 
 def cmd_ledger_init(args: argparse.Namespace) -> None:
+    if not valid_owner(args.owner_conversation_id):
+        emit({"ok": False, "errors": ["invalid owner_conversation_id"]}, 2)
+    if args.peer_agent_id == "codex" or (args.local_agent_id == "codex" and (
+        args.peer_agent_id not in {"dot", "grok"} or args.review_mode != "read-only"
+        or args.source_verified_opt_in or args.enable_conditional_approved_poller_stop
+    )):
+        emit({"ok": False, "errors": ["codex is a manual read-only initiator for dot/grok only"]}, 2)
     if bool(args.ledger) == bool(args.ledger_root):
         emit({"ok": False, "errors": ["specify exactly one of --ledger or --ledger-root"]}, 2)
     if not RE_SLUG.fullmatch(args.task_slug):
@@ -2607,6 +2652,8 @@ def cmd_ledger_init(args: argparse.Namespace) -> None:
             "sent_requests": {},
             "receipts": {},
         }
+        if args.ledger_root:
+            ledger["require_owner_check"] = True
         if args.group_id is not None:
             ledger["group_id"] = args.group_id
         atomic_write_json(ledger_real, ledger)
@@ -2615,7 +2662,7 @@ def cmd_ledger_init(args: argparse.Namespace) -> None:
 
 def cmd_ledger_begin_send(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         errs: list[str] = []
         if ledger["task_state"] != "active":
             errs.append(f"cannot send when task_state={ledger['task_state']!r}")
@@ -2700,7 +2747,7 @@ def cmd_ledger_begin_send(args: argparse.Namespace) -> None:
 
 def cmd_ledger_record_send(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         ev = load_json_file(args.verify_sent_json)
         errs: list[str] = []
         if ledger["task_state"] != "active":
@@ -2860,7 +2907,7 @@ def cmd_ledger_record_send(args: argparse.Namespace) -> None:
 
 def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         errs: list[str] = []
         if ledger["task_state"] != "active":
             errs.append(f"cannot begin poller transition when task_state={ledger['task_state']!r}")
@@ -2894,6 +2941,8 @@ def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
             errs.append("hard conflict fence active: only read-only Stage A->B observation or begin-cancel permitted")
 
         if state == "pending_mount":
+            if ledger.get("local_agent_id") == "codex":
+                errs.append("manual codex dispatch cannot mount a poller")
             if purpose not in {"initial_delay", "recurring_cron"}:
                 errs.append(f"pending_mount requires purpose in {{initial_delay, recurring_cron}}, got {purpose!r}")
             if target_phase and target_phase != purpose:
@@ -2985,7 +3034,7 @@ def cmd_ledger_begin_poller_transition(args: argparse.Namespace) -> None:
 
 def cmd_ledger_commit_poller(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         pt = ledger.get("poller_transition") or {}
         poller = ledger.get("poller") or {}
         errs: list[str] = []
@@ -3155,6 +3204,8 @@ def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
             reasons.append(f"task_state={ledger.get('task_state')}")
         if ledger.get("cancel_requested"):
             reasons.append("cancel_requested")
+        if ledger.get("terminal_closure_intent") != "not_applicable":
+            reasons.append("terminal_closure_intent")
         if pt.get("state") != "idle":
             reasons.append(f"poller_transition_not_idle:{pt.get('state')}")
         if poller.get("listener_cleanup_state") != "active":
@@ -3180,7 +3231,7 @@ def cmd_ledger_check_tick(args: argparse.Namespace) -> None:
 
 def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         vr = load_json_file(args.verify_receipt_json)
         # B2(c) + A2: Enforce bound clean census + generation/poller/phase match BEFORE writing!
         bind_errs = validate_bound_verify_receipt(
@@ -3245,7 +3296,19 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
                 entry["early_poller_stop_eligible"] = False
             ledger["has_conflict"] = True
             atomic_write_json(ledger_real, ledger)
-            emit({"ok": True, "status": "conflict", "has_conflict": True}, 0)
+            emit({"ok": True, "status": "conflict", "has_conflict": True, "newly_accepted": False}, 0)
+
+        # Still persist conflicts above while stopping. Never accept a scan made
+        # during a transition after it reverts to idle (e.g. mount_not_found).
+        binding = vr["ledger_binding"]
+        if ledger.get("terminal_closure_intent") != "not_applicable" or (
+            "require_owner_check" in ledger and (
+                (ledger.get("poller_transition") or {}).get("state") != "idle"
+                or binding.get("poller_transition_state") != "idle"
+                or binding.get("terminal_closure_intent") != "not_applicable"
+            )
+        ):
+            emit({"ok": False, "errors": ["transition or closure in progress; reconcile and rescan"]}, 2)
 
         if existing.get("status") == "conflict" or ledger.get("has_conflict"):
             emit({"ok": False, "errors": ["hard conflict fence active; cannot overwrite conflict receipt"]}, 2)
@@ -3258,6 +3321,9 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
                     or current[0] != sole or sole.get("admitted") is not True or sole.get("errors")):
                 emit({"ok": False, "errors": ["expected exactly one matching admitted_target and sole_receipt"]}, 2)
 
+            if not all(valid_receipt_trust(ledger, item) for item in (sole, current[0])):
+                emit({"ok": False, "errors": ["receipt trust is inconsistent with ledger authorization or authentication"]}, 2)
+
         has_invalid_candidate = any(isinstance(m, dict) and m.get("classification") == "invalid" for m in msgs)
         sent_rec = ledger["sent_requests"][req_id]
         if sent_rec.get("review_binding") and has_invalid_candidate and sole and not existing["accepted_message_id"]:
@@ -3265,7 +3331,7 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             existing["deferred_candidate"] = {k: sole[k] for k in ("message_id", "content_sha256")}
             ledger["receipts"][req_id] = existing
             atomic_write_json(ledger_real, ledger)
-            emit({"ok": True, "status": "deferred", "request_id": req_id, "receipt": existing}, 0)
+            emit({"ok": True, "status": "deferred", "newly_accepted": False, "request_id": req_id, "receipt": existing}, 0)
 
         if dedup == "none" and not has_invalid_candidate and args.poll_id and RE_POLL_ID.fullmatch(args.poll_id):
             empty_polls = list(existing.get("seen_empty_poll_ids") or [])
@@ -3274,8 +3340,12 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             existing["seen_empty_poll_ids"] = empty_polls
             existing["empty_poll_count"] = len(empty_polls)
 
+        newly_accepted = False
         if dedup in {"new", "duplicate_accepted"} and isinstance(sole, dict):
             if existing["accepted_message_id"] is None:
+                if dedup != "new":
+                    emit({"ok": False, "errors": ["duplicate without prior acceptance"]}, 2)
+                newly_accepted = True
                 existing.pop("deferred_candidate", None)
                 recv_ms = valid_epoch_ms(sole.get("internal_date_ms"))
                 sent_ms = sent_rec.get("sent_internal_date_ms")
@@ -3324,13 +3394,13 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
                 ledger["has_conflict"] = True
         ledger["receipts"][req_id] = existing
         atomic_write_json(ledger_real, ledger)
-        emit({"ok": True, "request_id": req_id, "receipt": existing}, 0)
+        emit({"ok": True, "request_id": req_id, "receipt": existing, "newly_accepted": newly_accepted}, 0)
 
 
 def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
     """B3 + B5 strict ordering: validate bound closure census & real terminal applicability BEFORE teardown."""
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         errs: list[str] = []
         if ledger["task_state"] != "active":
             errs.append(f"cannot begin closure when task_state={ledger['task_state']!r}")
@@ -3360,6 +3430,8 @@ def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
                 )
             )
 
+        if isinstance(rrec, dict) and not valid_receipt_trust(ledger, rrec):
+            errs.append("invalid persisted receipt trust for closure")
         if args.closure_kind == "approved_review":
             if ledger.get("task_kind") != "review":
                 errs.append("approved_review closure requires task_kind=review")
@@ -3418,7 +3490,7 @@ def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
 
 def cmd_ledger_record_closure_notice(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         errs: list[str] = []
         if ledger.get("terminal_closure_intent") != "pending":
             errs.append("record-closure-notice requires terminal_closure_intent=pending")
@@ -3492,7 +3564,7 @@ def cmd_ledger_record_closure_notice(args: argparse.Namespace) -> None:
 
 def cmd_ledger_finalize_closure(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         errs: list[str] = []
         if ledger["task_state"] != "active":
             errs.append(f"task_state is already {ledger['task_state']!r}")
@@ -3530,7 +3602,7 @@ def cmd_ledger_finalize_closure(args: argparse.Namespace) -> None:
 def cmd_ledger_begin_cancel(args: argparse.Namespace) -> None:
     """Independent cancel_task path (B4 + B5 + Dot R3 Hint 2): preserves in-flight poller_transition for mandatory reconciliation."""
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         if ledger["task_state"] != "active":
             emit({"ok": False, "errors": [f"cannot cancel when task_state={ledger['task_state']!r}"]}, 2)
 
@@ -3558,7 +3630,7 @@ def cmd_ledger_begin_cancel(args: argparse.Namespace) -> None:
 
 def cmd_ledger_finalize_cancel(args: argparse.Namespace) -> None:
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
-        ledger = require_ledger(ledger_real)
+        ledger = require_owned_ledger(ledger_real, args)
         errs: list[str] = []
         if ledger["task_state"] != "active":
             errs.append(f"task_state is already {ledger['task_state']!r}")
@@ -4228,6 +4300,9 @@ def build_parser() -> argparse.ArgumentParser:
     lfx = lsub.add_parser("finalize-cancel")
     lfx.add_argument("--ledger", required=True)
     lfx.set_defaults(func=cmd_ledger_finalize_cancel)
+
+    for writer in (lbs, lrs, lpt, lcp, lrr, lbc, lcn, lfc, lbx, lfx):
+        writer.add_argument("--owner-conversation-id", help="Required on new shared (--ledger-root) ledgers")
 
     lsh = lsub.add_parser("show")
     lsh.add_argument("--ledger", required=True)
