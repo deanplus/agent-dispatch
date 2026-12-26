@@ -2127,6 +2127,720 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(vr_meta["census_status"], "uncertain")
         self.assertTrue(any("incomplete_gmail_get_payload:rcpt_meta" in r for r in vr_meta["census_reasons"]))
 
+    def test_review_binding_v1_and_expected_body_sha256_gates(self) -> None:
+        review_id = "2026-12-26-demo_task-a1b2"
+        prop_sha = "a" * 64
+        commit_40 = "b" * 40
+        commit_64 = "c" * 64
+
+        good_prop_binding = (
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 "
+            f"target={commit_40} proposal_sha256={prop_sha} required_reviewers=dot,grok"
+        )
+        good_impl_binding = (
+            f"Review-Binding-v1 review_id={review_id} phase=impl round=2 "
+            f"target={commit_64} proposal_sha256=none required_reviewers=dot"
+        )
+        subj = f"[DISPATCH][{TASK_SLUG}] Proposal R1"
+        body_prop = make_request_body(
+            prose=f"{good_prop_binding}\nReview Target: ~/projects/demo/plan.md\nOutput Requirements: Return receipt."
+        )
+        bf = self.write_text("rb_prop.txt", body_prop)
+        rc, lint_ok = self.run_cli("lint-envelope", "--body-file", bf, "--subject", subj, "--require-review-binding")
+        self.assertEqual(rc, 0, lint_ok)
+        self.assertEqual(
+            lint_ok["review_binding"],
+            {
+                "review_id": review_id,
+                "phase": "proposal",
+                "round": 1,
+                "target": commit_40,
+                "proposal_sha256": prop_sha,
+                "required_reviewers": ["dot", "grok"],
+            },
+        )
+
+        # Valid impl binding with non-git and 64-hex commit
+        body_impl = make_request_body(prose=f"{good_impl_binding}\nReview Target: ~/projects/demo")
+        bf_impl = self.write_text("rb_impl.txt", body_impl)
+        rc, lint_impl = self.run_cli("lint-envelope", "--body-file", bf_impl, "--subject", subj, "--require-review-binding")
+        self.assertEqual(rc, 0, lint_impl)
+        self.assertEqual(lint_impl["review_binding"]["proposal_sha256"], "none")
+
+        # Negative Review-Binding-v1 cases
+        bad_bindings = [
+            # Extra whitespace / tab
+            f"Review-Binding-v1  review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            f"Review-Binding-v1\treview_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            # Reordered keys
+            f"Review-Binding-v1 phase=proposal review_id={review_id} round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            # Duplicate key
+            f"Review-Binding-v1 review_id={review_id} review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            # Leading zero round
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=01 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            # Round exceeds proposal cap 3
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=4 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            # Round exceeds impl cap 5
+            f"Review-Binding-v1 review_id={review_id} phase=impl round=6 target=non-git proposal_sha256=none required_reviewers=dot",
+            # Proposal missing sha256
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256=none required_reviewers=dot",
+            # Non-proposal with sha256 instead of none
+            f"Review-Binding-v1 review_id={review_id} phase=impl round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot",
+            # Non-ascending required_reviewers
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=grok,dot",
+            # Duplicate reviewer
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot,dot",
+            # Recipient 'dot' missing from required_reviewers
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=codex,grok",
+            # Invalid role
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 target=non-git proposal_sha256={prop_sha} required_reviewers=dot,duet",
+            # Uppercase target
+            f"Review-Binding-v1 review_id={review_id} phase=impl round=1 target={'A' * 40} proposal_sha256=none required_reviewers=dot",
+        ]
+        for idx, bad_line in enumerate(bad_bindings):
+            p_bad = self.write_text(f"rb_bad_{idx}.txt", make_request_body(prose=f"{bad_line}\nDetails: test"))
+            rc, res_bad = self.run_cli("lint-envelope", "--body-file", p_bad, "--subject", subj)
+            self.assertEqual(rc, 2, f"expected failure for case {idx}: {bad_line}")
+
+        # Duplicate Review-Binding prefix later in prose rejected
+        dup_prose = make_request_body(prose=f"{good_prop_binding}\nMore text.\n{good_prop_binding}")
+        rc, res_dup = self.run_cli("lint-envelope", "--body-file", self.write_text("rb_dup.txt", dup_prose), "--subject", subj)
+        self.assertEqual(rc, 2, res_dup)
+
+        # Missing Review-Binding fails when --require-review-binding is set, passes without it
+        plain_body = make_request_body()
+        p_plain = self.write_text("rb_plain.txt", plain_body)
+        rc, _ = self.run_cli("lint-envelope", "--body-file", p_plain, "--subject", subj)
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("lint-envelope", "--body-file", p_plain, "--subject", subj, "--require-review-binding")
+        self.assertEqual(rc, 2)
+
+        # verify-sent extracts review_binding & internal_date_ms; record-send checks expected_body_sha256 & multi-To
+        ledger = str(self.root / "rb_ledger.json")
+        rc, _ = self.run_cli(
+            "ledger", "init", "--ledger", ledger, "--task-slug", TASK_SLUG, "--task-kind", "review",
+            "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL,
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+        )
+        self.assertEqual(rc, 0)
+        expected_sha = hashlib.sha256(body_prop.encode("utf-8")).hexdigest()
+        rc, bs = self.run_cli(
+            "ledger", "begin-send", "--ledger", ledger, "--request-id", REQ1, "--mode", "new",
+            "--reply-policy", "reply-once", "--expected-body-sha256", "0" * 64,
+            "--initiated-at", "2026-12-25T16:00:00Z",
+        )
+        self.assertEqual(rc, 0, bs)
+        sent_msg = make_sent_gmail_json("msg_rb_1", subj, body_prop)
+        sent_msg["internalDate"] = "1766678418000"
+        rc, vs = self.run_cli(
+            "verify-sent", "--gmail-json", self.write_json("sent_rb.json", sent_msg),
+            "--expected-from-email", OWNER_EMAIL, "--expected-to-email", PEER_EMAIL,
+            "--expected-subject", subj, "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+            "--expected-from", "antigravity", "--expected-to", "dot", "--expected-mode", "new",
+            "--expected-reply-policy", "reply-once", "--expected-body-sha256", expected_sha,
+        )
+        self.assertEqual(rc, 0, vs)
+        self.assertEqual(vs["internal_date_ms"], 1766678418000)
+        self.assertTrue(vs["single_recipient_verified"])
+        self.assertEqual(vs["review_binding"]["review_id"], review_id)
+
+        # Mismatched pending expected_body_sha256 MUST fail record-send!
+        rc, rs_bad = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json("vs_rb.json", vs))
+        self.assertEqual(rc, 2, rs_bad)
+
+        # Multi-To sent evidence MUST fail record-send!
+        sent_multi = make_sent_gmail_json("msg_rb_multi", subj, body_prop, to_hdr=f"{PEER_EMAIL}, other@example.com")
+        rc, vs_multi = self.run_cli(
+            "verify-sent", "--gmail-json", self.write_json("sent_multi.json", sent_multi),
+            "--expected-from-email", OWNER_EMAIL, "--expected-to-email", PEER_EMAIL,
+            "--expected-subject", subj, "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+            "--expected-from", "antigravity", "--expected-to", "dot", "--expected-mode", "new",
+            "--expected-reply-policy", "reply-once", "--allow-multi-to",
+        )
+        self.assertEqual(rc, 0, vs_multi)
+        self.assertFalse(vs_multi["single_recipient_verified"])
+        rc, rs_multi = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json("vs_multi.json", vs_multi))
+        self.assertEqual(rc, 2, rs_multi)
+
+    def test_grok_five_line_merged_header_and_safe_export(self) -> None:
+        ledger, _, _ = self.init_and_send_r1(ledger_name="grok_export.json", mount_poller=False)
+        r_subj = f"[DISPATCH][{TASK_SLUG}] Proposal R1 [receipt]"
+        # 5-line merged Grok sample (line 1 merges protocol+kind; line 2 merges slug+req+irt+from) + intact HTML <pre>
+        merged_body = (
+            "protocol: agent-dispatch/v1 kind: receipt\n"
+            f"task_slug: {TASK_SLUG} request_id: g_r1_rcpt in_reply_to: {REQ1} from: dot\n"
+            "to: antigravity\n"
+            "mode: new\n"
+            "reply_policy: no-reply\n"
+        )
+        m_merged = make_receipt_gmail_json("rcpt_grok5", r_subj, merged_body)
+        m_merged["payload"]["parts"][1]["body"]["data"] = b64url("<pre>" + make_receipt_body() + "</pre>")
+        m_merged_p = self.write_json("m_merged.json", m_merged)
+        s_merged = self.write_json("s_merged.json", [{"id": "rcpt_grok5", "threadId": "rcpt_grok5"}])
+
+        out_file = self.root / "accepted_grok.txt"
+        rc, vr_merged = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_merged, "--search-max", "50",
+            "--gmail-json", m_merged_p, "--out-accepted-body", str(out_file),
+        )
+        # Original ok semantics preserved, file NOT created, line 1 error reported FIRST
+        self.assertEqual(rc, 0, vr_merged)
+        self.assertEqual(vr_merged["census_status"], "clean")
+        self.assertEqual(vr_merged["dedup_status"], "none")
+        self.assertIsNone(vr_merged["sole_receipt"])
+        self.assertFalse(out_file.exists())
+        msg_errs = vr_merged["messages"][0]["errors"]
+        self.assertTrue(msg_errs, "expected parse errors on 5-line merged receipt")
+        self.assertIn("line 1", msg_errs[0])
+        self.assertIn("embedded second control header", msg_errs[0])
+
+        # Mutual exclusion between --out-accepted-body and --out-body-dir
+        rc, vr_mutex = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_merged, "--search-max", "50", "--gmail-json", m_merged_p,
+            "--out-accepted-body", str(out_file), "--out-body-dir", str(self.root / "diag"),
+        )
+        self.assertEqual(rc, 2, vr_mutex)
+
+        # Clean valid receipt exports 0600 file; invalid candidate in same batch suppresses export
+        valid_body = make_receipt_body()
+        m_valid = make_receipt_gmail_json("rcpt_ok", r_subj, valid_body)
+        m_valid_p = self.write_json("m_ok.json", m_valid)
+        s_mixed = self.write_json(
+            "s_mixed.json", [{"id": "rcpt_ok", "threadId": "rcpt_ok"}, {"id": "rcpt_grok5", "threadId": "rcpt_grok5"}]
+        )
+        out_mixed = self.root / "accepted_mixed.txt"
+        rc, vr_mixed = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_mixed, "--search-max", "50",
+            "--gmail-json", m_valid_p, "--gmail-json", m_merged_p,
+            "--out-accepted-body", str(out_mixed),
+        )
+        self.assertEqual(rc, 0, vr_mixed)
+        self.assertFalse(out_mixed.exists(), "invalid candidate in batch must suppress --out-accepted-body")
+
+        s_ok = self.write_json("s_ok.json", [{"id": "rcpt_ok", "threadId": "rcpt_ok"}])
+        out_ok = self.root / "accepted_ok.txt"
+        rc, vr_ok = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_ok, "--search-max", "50", "--gmail-json", m_valid_p,
+            "--out-accepted-body", str(out_ok),
+        )
+        self.assertEqual(rc, 0, vr_ok)
+        self.assertTrue(out_ok.exists())
+        self.assertEqual(out_ok.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(out_ok.read_text(encoding="utf-8"), valid_body)
+
+        # File reuse rejected (O_EXCL)
+        rc, vr_reuse = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_ok, "--search-max", "50", "--gmail-json", m_valid_p,
+            "--out-accepted-body", str(out_ok),
+        )
+        self.assertEqual(rc, 2, vr_reuse)
+
+        # Non-0700 parent dir rejected
+        wide_dir = self.root / "wide_dir"
+        wide_dir.mkdir(mode=0o755)
+        wide_dir.chmod(0o755)
+        rc, vr_wide = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_ok, "--search-max", "50", "--gmail-json", m_valid_p,
+            "--out-accepted-body", str(wide_dir / "body.txt"),
+        )
+        self.assertEqual(rc, 2, vr_wide)
+        self.assertFalse((wide_dir / "body.txt").exists())
+
+        # Symlink target rejected
+        link_out = self.root / "link_out.txt"
+        link_out.symlink_to(self.root / "nonexistent_target.txt")
+        rc, vr_link = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_ok, "--search-max", "50", "--gmail-json", m_valid_p,
+            "--out-accepted-body", str(link_out),
+        )
+        self.assertEqual(rc, 2, vr_link)
+
+        # --out-body-dir collision rejected (two IDs sanitizing to same filename)
+        diag_dir = self.root / "diag_priv"
+        diag_dir.mkdir(mode=0o700)
+        m_c1 = make_receipt_gmail_json("id/a", r_subj, valid_body)
+        m_c2 = make_receipt_gmail_json("id_a", r_subj, valid_body)
+        rc, vr_col = self.run_cli(
+            "verify-receipt", "--peer-email", PEER_EMAIL, "--original-sent-json",
+            self.write_json("orig_col.json", make_sent_gmail_json("s_col", f"[DISPATCH][{TASK_SLUG}] T", make_request_body())),
+            "--gmail-json", self.write_json("mc1.json", m_c1), "--gmail-json", self.write_json("mc2.json", m_c2),
+            "--out-body-dir", str(diag_dir),
+        )
+        self.assertEqual(rc, 2, vr_col)
+        self.assertEqual(vr_col.get("error_code"), "out_body_dir_collision")
+
+    def test_accepted_receipt_pre_mount_early_stop_round_switch_and_negatives(self) -> None:
+        review_id = "2026-12-26-demo_task-c3d4"
+        prop_sha = "d" * 64
+        r1_binding = (
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=1 "
+            f"target=non-git proposal_sha256={prop_sha} required_reviewers=dot,grok"
+        )
+        r2_binding = (
+            f"Review-Binding-v1 review_id={review_id} phase=proposal round=2 "
+            f"target=non-git proposal_sha256={'e' * 64} required_reviewers=dot,grok"
+        )
+        subj = f"[DISPATCH][{TASK_SLUG}] Proposal"
+        r_subj = f"[DISPATCH][{TASK_SLUG}] Proposal [receipt]"
+
+        # 1. Pre-mount (generation=0, poller_task_id=None, poller_phase=none) -> accepted-receipt succeeds
+        ledger = str(self.root / "ar_premount.json")
+        rc, _ = self.run_cli(
+            "ledger", "init", "--ledger", ledger, "--task-slug", TASK_SLUG, "--task-kind", "review",
+            "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL,
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+            "--enable-conditional-approved-poller-stop",
+        )
+        self.assertEqual(rc, 0)
+        body1 = make_request_body(request_id=REQ1, mode="new", prose=f"{r1_binding}\nCheck plan.")
+        sha1 = hashlib.sha256(body1.encode("utf-8")).hexdigest()
+        rc, _ = self.run_cli(
+            "ledger", "begin-send", "--ledger", ledger, "--request-id", REQ1, "--mode", "new",
+            "--reply-policy", "reply-once", "--expected-body-sha256", sha1,
+            "--initiated-at", "2026-12-25T16:00:00Z",
+        )
+        self.assertEqual(rc, 0)
+        s1_msg = make_sent_gmail_json("sent_r1", subj, body1)
+        s1_msg["internalDate"] = "1766678418000"
+        rc, vs1 = self.run_cli(
+            "verify-sent", "--gmail-json", self.write_json("s1.json", s1_msg),
+            "--expected-from-email", OWNER_EMAIL, "--expected-to-email", PEER_EMAIL,
+            "--expected-subject", subj, "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+            "--expected-from", "antigravity", "--expected-to", "dot", "--expected-mode", "new",
+            "--expected-reply-policy", "reply-once", "--expected-body-sha256", sha1,
+        )
+        self.assertEqual(rc, 0, vs1)
+        rc, _ = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json("vs1.json", vs1))
+        self.assertEqual(rc, 0)
+
+        # Clean empty poll with poll_id deduplication before receipt arrives
+        s_empty = self.write_json("s_empty.json", [])
+        rc, vr_empty = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_empty, "--search-max", "50",
+        )
+        self.assertEqual(rc, 0, vr_empty)
+        vr_empty_p = self.write_json("vr_empty.json", vr_empty)
+        rc, rr_e1 = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_empty_p, "--poll-id", "poll_1")
+        self.assertEqual(rc, 0, rr_e1)
+        rc, rr_e2 = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_empty_p, "--poll-id", "poll_1")
+        self.assertEqual(rc, 0, rr_e2)
+        self.assertEqual(rr_e2["receipt"]["empty_poll_count"], 1)
+
+        # Reject generation=None in verify-receipt binding
+        vr_bad_gen = dict(vr_empty)
+        vr_bad_gen["ledger_binding"] = dict(vr_empty["ledger_binding"], generation=None)
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", self.write_json("vr_bad_gen.json", vr_bad_gen))
+        self.assertEqual(rc, 2)
+
+        # Receipt arrives BEFORE poller mount (generation=0) with negative arrival delta -> still accepted, anomaly flagged!
+        rcpt1_body = make_receipt_body(in_reply_to=REQ1, verdict_line="review_verdict: approved")
+        m_r1 = make_receipt_gmail_json("rcpt_r1", r_subj, rcpt1_body)
+        m_r1["internalDate"] = "1766678410000"  # 8s earlier than sent_internal_date_ms -> negative_arrival_delta
+        m_r1_p = self.write_json("m_r1.json", m_r1)
+        s_r1 = self.write_json("s_r1.json", [{"id": "rcpt_r1", "threadId": "rcpt_r1"}])
+        out_r1 = self.root / "accepted_r1.txt"
+        rc, vr1 = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_r1, "--search-max", "50", "--gmail-json", m_r1_p,
+            "--out-accepted-body", str(out_r1),
+        )
+        self.assertEqual(rc, 0, vr1)
+        self.assertEqual(vr1["ledger_binding"]["generation"], 0)
+        self.assertIsNone(vr1["ledger_binding"]["poller_task_id"])
+        vr1_p = self.write_json("vr1.json", vr1)
+        rc, rr1 = self.run_cli(
+            "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
+            "--observed-at", "2026-12-25T16:05:00Z",
+        )
+        self.assertEqual(rc, 0, rr1)
+        self.assertEqual(rr1["receipt"]["timing_anomaly"], "negative_arrival_delta")
+        self.assertEqual(rr1["receipt"]["acceptance_proof"]["recorded_generation"], 0)
+
+        # accepted-receipt succeeds at generation=0
+        rc, ar1 = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
+            "--body-file", str(out_r1), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+        )
+        self.assertEqual(rc, 0, ar1)
+        self.assertEqual(ar1["proof_schema_version"], "accepted-receipt-v1")
+        self.assertEqual(ar1["recorded_generation"], 0)
+        self.assertEqual(ar1["review_verdict"], "approved")
+        self.assertNotIn("peer_email", ar1)
+        self.assertNotIn("owner_email", ar1)
+
+        # Subsequent duplicate/empty poll does NOT overwrite first acceptance_proof or timestamps
+        rc, _ = self.run_cli(
+            "ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
+            "--observed-at", "2026-12-25T16:10:00Z",
+        )
+        self.assertEqual(rc, 0)
+        rc, sh = self.run_cli("ledger", "show", "--ledger", ledger)
+        self.assertEqual(sh["ledger"]["receipts"][REQ1]["first_observed_at_utc"], "2026-12-25T16:05:00Z")
+
+        # 2. Switch to Round 2 (and mount poller -> generation=1); historical Round 1 accepted-receipt STILL succeeds!
+        body2 = make_request_body(request_id=REQ2, mode="followup", prose=f"{r2_binding}\nCheck v2.")
+        sha2 = hashlib.sha256(body2.encode("utf-8")).hexdigest()
+        rc, _ = self.run_cli(
+            "ledger", "begin-send", "--ledger", ledger, "--request-id", REQ2, "--mode", "followup",
+            "--reply-policy", "reply-once", "--expected-body-sha256", sha2,
+        )
+        self.assertEqual(rc, 0)
+        s2_msg = make_sent_gmail_json("sent_r2", subj, body2)
+        s2_msg["internalDate"] = "1766679000000"
+        rc, vs2 = self.run_cli(
+            "verify-sent", "--gmail-json", self.write_json("s2.json", s2_msg),
+            "--expected-from-email", OWNER_EMAIL, "--expected-to-email", PEER_EMAIL,
+            "--expected-subject", subj, "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+            "--expected-from", "antigravity", "--expected-to", "dot", "--expected-mode", "followup",
+            "--expected-reply-policy", "reply-once", "--expected-body-sha256", sha2,
+        )
+        self.assertEqual(rc, 0, vs2)
+        rc, _ = self.run_cli("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json("vs2.json", vs2))
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "begin-poller-transition", "--ledger", ledger, "--state", "pending_mount", "--purpose", "initial_delay")
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "commit-poller", "--ledger", ledger, "--action", "mounted", "--poller-task-id", "poller_r2", "--poller-phase", "initial_delay")
+        self.assertEqual(rc, 0)
+
+        # Historical Round 1 proof STILL valid after Round 2 switch & gen=1!
+        rc, ar1_hist = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr1_p,
+            "--body-file", str(out_r1), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+        )
+        self.assertEqual(rc, 0, ar1_hist)
+        self.assertEqual(ar1_hist["recorded_generation"], 0)
+        self.assertEqual(ar1_hist["transport_round"], 1)
+
+        # Round 2 accepted -> early stop (stage_a_skipped_approved) -> closure -> accepted-receipt STILL valid!
+        rcpt2_body = make_receipt_body(in_reply_to=REQ2, request_id="r2_rcpt_1", verdict_line="review_verdict: approved")
+        m_r2 = make_receipt_gmail_json("rcpt_r2", r_subj, rcpt2_body)
+        m_r2["internalDate"] = "1766679200000"
+        m_r2_p = self.write_json("m_r2.json", m_r2)
+        s_r2 = self.write_json("s_r2.json", [{"id": "rcpt_r1", "threadId": "rcpt_r1"}, {"id": "rcpt_r2", "threadId": "rcpt_r2"}])
+        out_r2 = self.root / "accepted_r2.txt"
+        rc, vr2 = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_r2, "--search-max", "50", "--gmail-json", m_r2_p,
+            "--out-accepted-body", str(out_r2),
+        )
+        self.assertEqual(rc, 0, vr2)
+        vr2_p = self.write_json("vr2.json", vr2)
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr2_p)
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "commit-poller", "--ledger", ledger, "--action", "stage_a_skipped_approved", "--verify-receipt-json", vr2_p)
+        self.assertEqual(rc, 0)
+
+        # Post-early-stop accepted-receipt for R2 succeeds!
+        rc, ar2_early = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr2_p,
+            "--body-file", str(out_r2), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+        )
+        self.assertEqual(rc, 0, ar2_early)
+        self.assertEqual(ar2_early["recorded_generation"], 1)
+
+        # Closure census & finalize-closure -> accepted-receipt STILL succeeds!
+        rc, cc2 = self.run_cli(
+            "verify-receipt", "--ledger", ledger, "--peer-email", PEER_EMAIL,
+            "--search-json", s_r2, "--search-max", "50", "--gmail-json", m_r2_p, "--closure-census",
+        )
+        self.assertEqual(rc, 0, cc2)
+        rc, _ = self.run_cli(
+            "ledger", "begin-closure", "--ledger", ledger, "--closure-kind", "approved_review",
+            "--notice-state", "skipped_by_user", "--closure-census-json", self.write_json("cc2.json", cc2),
+        )
+        self.assertEqual(rc, 0)
+        rc, _ = self.run_cli("ledger", "finalize-closure", "--ledger", ledger)
+        self.assertEqual(rc, 0)
+        rc, ar2_closed = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr2_p,
+            "--body-file", str(out_r2), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+        )
+        self.assertEqual(rc, 0, ar2_closed)
+
+        # Negatives: tampered body, wrong reviewer, tampered vr, legacy ledger missing binding/expected_sha, cancelled ledger
+        swapped_body = self.write_text("swapped.txt", rcpt2_body + "tampered\n")
+        rc, _ = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr2_p,
+            "--body-file", swapped_body, "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+        )
+        self.assertEqual(rc, 2)
+        rc, _ = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", vr2_p,
+            "--body-file", str(out_r2), "--expected-reviewer", "grok",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+        )
+        self.assertEqual(rc, 2)
+        vr2_tampered = dict(vr2, census_reasons=["tampered"])
+        rc, _ = self.run_cli(
+            "accepted-receipt", "--ledger", ledger, "--verify-receipt-json", self.write_json("vr2_t.json", vr2_tampered),
+            "--body-file", str(out_r2), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+        )
+        self.assertEqual(rc, 2)
+
+        # Legacy ledger without expected_body_sha256 / Review-Binding-v1 rejected by accepted-receipt
+        l_leg, _, _ = self.init_and_send_r1(ledger_name="ar_legacy.json", mount_poller=False)
+        out_leg = self.root / "accepted_leg.txt"
+        rc, vr_leg = self.run_cli(
+            "verify-receipt", "--ledger", l_leg, "--peer-email", PEER_EMAIL,
+            "--search-json", s_r1, "--search-max", "50", "--gmail-json", m_r1_p,
+            "--out-accepted-body", str(out_leg),
+        )
+        self.assertEqual(rc, 0, vr_leg)
+        vr_leg_p = self.write_json("vr_leg.json", vr_leg)
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", l_leg, "--verify-receipt-json", vr_leg_p)
+        self.assertEqual(rc, 0)
+        rc, ar_leg = self.run_cli(
+            "accepted-receipt", "--ledger", l_leg, "--verify-receipt-json", vr_leg_p,
+            "--body-file", str(out_leg), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ1,
+        )
+        self.assertEqual(rc, 2, ar_leg)
+
+        # Cancelled ledger rejected by accepted-receipt
+        raw_cancelled = json.loads(Path(ledger).read_text(encoding="utf-8"))
+        raw_cancelled["cancel_requested"] = True
+        raw_cancelled["task_state"] = "cancelled"
+        l_canc = self.write_json("ar_cancelled.json", raw_cancelled)
+        rc, ar_canc = self.run_cli(
+            "accepted-receipt", "--ledger", l_canc, "--verify-receipt-json", vr2_p,
+            "--body-file", str(out_r2), "--expected-reviewer", "dot",
+            "--expected-task-slug", TASK_SLUG, "--expected-request-id", REQ2,
+        )
+        self.assertEqual(rc, 2, ar_canc)
+
+    def test_flock_mutual_exclusion_concurrency_and_parallel_ledger_root(self) -> None:
+        import fcntl
+        import os
+
+        # 1. Parallel --ledger-root maps same task_slug + different peers to distinct ledgers; duplicate key blocked
+        lroot = self.root / "parallel_ledgers"
+        lroot.mkdir(mode=0o700)
+        grok_email = "grok@x.ai"
+        rc, init_dot = self.run_cli(
+            "ledger", "init", "--ledger-root", str(lroot), "--task-slug", TASK_SLUG, "--task-kind", "review",
+            "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL,
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24", "--group-id", "grp_dual_1",
+        )
+        self.assertEqual(rc, 0, init_dot)
+        rc, init_grok = self.run_cli(
+            "ledger", "init", "--ledger-root", str(lroot), "--task-slug", TASK_SLUG, "--task-kind", "review",
+            "--owner-conversation-id", CONV_ID, "--peer-agent-id", "grok", "--peer-email", grok_email,
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24", "--group-id", "grp_dual_1",
+        )
+        self.assertEqual(rc, 0, init_grok)
+        self.assertNotEqual(init_dot["ledger_path"], init_grok["ledger_path"])
+
+        # Cross-session hijack on same (peer_email, task_slug) rejected
+        rc, hijack = self.run_cli(
+            "ledger", "init", "--ledger-root", str(lroot), "--task-slug", TASK_SLUG, "--task-kind", "review",
+            "--owner-conversation-id", "conv-other-9999", "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL.upper(),
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+        )
+        self.assertEqual(rc, 2, hijack)
+
+        # ledger path helper matches init ledger_path
+        rc, p_out = self.run_cli("ledger", "path", "--ledger-root", str(lroot), "--peer-email", PEER_EMAIL.upper(), "--task-slug", TASK_SLUG)
+        self.assertEqual(rc, 0, p_out)
+        self.assertEqual(p_out["ledger_path"], init_dot["ledger_path"])
+
+        # 2. Explicit flock contention: LOCK_EX blocks read (show) and write (begin-send) with exit 3 & ledger_busy
+        dot_ledger = Path(init_dot["ledger_path"])
+        lock_file = dot_ledger.parent / f".{dot_ledger.name}.lock"
+        self.assertTrue(lock_file.exists())
+        self.assertEqual(lock_file.stat().st_mode & 0o777, 0o600)
+
+        fd = os.open(str(lock_file), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc_w, out_w = self.run_cli(
+                "ledger", "begin-send", "--ledger", str(dot_ledger), "--request-id", REQ1,
+                "--mode", "new", "--reply-policy", "reply-once",
+            )
+            self.assertEqual(rc_w, 3, out_w)
+            self.assertEqual(out_w.get("error_code"), "ledger_busy")
+
+            rc_r, out_r = self.run_cli("ledger", "show", "--ledger", str(dot_ledger))
+            self.assertEqual(rc_r, 3, out_r)
+            self.assertEqual(out_r.get("error_code"), "ledger_busy")
+
+            # Downgrade to LOCK_SH: read succeeds, write still exits 3 (ledger_busy)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            rc_r2, out_r2 = self.run_cli("ledger", "show", "--ledger", str(dot_ledger))
+            self.assertEqual(rc_r2, 0, out_r2)
+            rc_w2, out_w2 = self.run_cli(
+                "ledger", "begin-send", "--ledger", str(dot_ledger), "--request-id", REQ1,
+                "--mode", "new", "--reply-policy", "reply-once",
+            )
+            self.assertEqual(rc_w2, 3, out_w2)
+            self.assertEqual(out_w2.get("error_code"), "ledger_busy")
+        finally:
+            os.close(fd)
+
+        # 3. Lock holder abnormal termination (SIGKILL) releases flock automatically
+        holder_code = (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "print('LOCKED', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(lock_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+            rc_busy, _ = self.run_cli("ledger", "show", "--ledger", str(dot_ledger))
+            self.assertEqual(rc_busy, 3)
+            holder.kill()
+            holder.wait(timeout=5)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+            if holder.stdout:
+                holder.stdout.close()
+            if holder.stderr:
+                holder.stderr.close()
+        rc_after_kill, _ = self.run_cli("ledger", "show", "--ledger", str(dot_ledger))
+        self.assertEqual(rc_after_kill, 0)
+
+        # 4. Synchronized two-process race on SAME ledger: one wins, pending_send never overwritten; separate ledgers keep BOTH
+        race_script = (
+            "import os, subprocess, sys, time\n"
+            "ready_file, go_file = sys.argv[1], sys.argv[2]\n"
+            "cmd = sys.argv[3:]\n"
+            "open(ready_file, 'w').close()\n"
+            "while not os.path.exists(go_file):\n"
+            "    time.sleep(0.005)\n"
+            "p = subprocess.run(cmd, capture_output=True, text=True)\n"
+            "sys.stdout.write(p.stdout)\n"
+            "sys.exit(p.returncode)\n"
+        )
+        go_same = self.root / "go_same"
+        rdy1, rdy2 = self.root / "rdy1", self.root / "rdy2"
+        p1 = subprocess.Popen(
+            [
+                sys.executable, "-c", race_script, str(rdy1), str(go_same),
+                sys.executable, str(TOOL), "ledger", "begin-send", "--ledger", str(dot_ledger),
+                "--request-id", "race_a_111111", "--mode", "new", "--reply-policy", "reply-once",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p2 = subprocess.Popen(
+            [
+                sys.executable, "-c", race_script, str(rdy2), str(go_same),
+                sys.executable, str(TOOL), "ledger", "begin-send", "--ledger", str(dot_ledger),
+                "--request-id", "race_b_222222", "--mode", "new", "--reply-policy", "reply-once",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        while not (rdy1.exists() and rdy2.exists()):
+            pass
+        go_same.write_text("go", encoding="utf-8")
+        out1, _ = p1.communicate(timeout=10)
+        out2, _ = p2.communicate(timeout=10)
+        rcs = sorted([p1.returncode, p2.returncode])
+        self.assertEqual(rcs[0], 0, f"expected one winner: {out1} / {out2}")
+        self.assertIn(rcs[1], {2, 3}, f"expected loser to fail with 2 or 3: {out1} / {out2}")
+        winner_req = "race_a_111111" if p1.returncode == 0 else "race_b_222222"
+        rc_sh, sh_dot = self.run_cli("ledger", "show", "--ledger", str(dot_ledger))
+        self.assertEqual(rc_sh, 0)
+        self.assertEqual(sh_dot["ledger"]["pending_send"]["request_id"], winner_req)
+
+        # Control: two separate ledgers (dot already has pending, grok gets its own concurrently) both preserved
+        grok_ledger = Path(init_grok["ledger_path"])
+        rc_g, _ = self.run_cli(
+            "ledger", "begin-send", "--ledger", str(grok_ledger),
+            "--request-id", "grok_r1_333333", "--mode", "new", "--reply-policy", "reply-once",
+        )
+        self.assertEqual(rc_g, 0)
+        rc_shg, sh_grok = self.run_cli("ledger", "show", "--ledger", str(grok_ledger))
+        self.assertEqual(rc_shg, 0)
+        self.assertEqual(sh_grok["ledger"]["pending_send"]["request_id"], "grok_r1_333333")
+
+        # Concurrent init on same key: strictly 1 succeeds
+        go_init = self.root / "go_init"
+        ir1, ir2 = self.root / "ir1", self.root / "ir2"
+        pi1 = subprocess.Popen(
+            [
+                sys.executable, "-c", race_script, str(ir1), str(go_init),
+                sys.executable, str(TOOL), "ledger", "init", "--ledger-root", str(lroot),
+                "--task-slug", "concurrent_init_slug", "--task-kind", "review",
+                "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL,
+                "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        pi2 = subprocess.Popen(
+            [
+                sys.executable, "-c", race_script, str(ir2), str(go_init),
+                sys.executable, str(TOOL), "ledger", "init", "--ledger-root", str(lroot),
+                "--task-slug", "concurrent_init_slug", "--task-kind", "review",
+                "--owner-conversation-id", "conv-other-2", "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL,
+                "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        while not (ir1.exists() and ir2.exists()):
+            pass
+        go_init.write_text("go", encoding="utf-8")
+        pi1.communicate(timeout=10)
+        pi2.communicate(timeout=10)
+        init_rcs = sorted([pi1.returncode, pi2.returncode])
+        self.assertEqual(init_rcs[0], 0)
+        self.assertIn(init_rcs[1], {2, 3})
+
+        # 5. Symlink ledger / symlink lock / bad lock mode rejected
+        sym_ledger = self.root / "sym_ledger.json"
+        sym_ledger.symlink_to(dot_ledger)
+        rc_sym, _ = self.run_cli("ledger", "show", "--ledger", str(sym_ledger))
+        self.assertEqual(rc_sym, 2)
+
+        bad_lock_ledger = self.root / "bad_lock.json"
+        bad_lock_file = self.root / ".bad_lock.json.lock"
+        bad_lock_file.symlink_to(dot_ledger)
+        rc_symlock, _ = self.run_cli(
+            "ledger", "init", "--ledger", str(bad_lock_ledger), "--task-slug", "bad_lock_slug",
+            "--task-kind", "review", "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot",
+            "--peer-email", PEER_EMAIL, "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+        )
+        self.assertEqual(rc_symlock, 2)
+
+        # 6. macOS /tmp system alias works while rejecting user symlinks
+        if os.path.islink("/tmp") and os.path.realpath("/tmp") == "/private/tmp":
+            alias_dir = Path(tempfile.mkdtemp(prefix="ad_alias_", dir="/tmp"))
+            try:
+                alias_ledger = alias_dir / "alias_l.json"
+                rc_al, out_al = self.run_cli(
+                    "ledger", "init", "--ledger", str(alias_ledger), "--task-slug", "alias_slug",
+                    "--task-kind", "review", "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot",
+                    "--peer-email", PEER_EMAIL, "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+                )
+                self.assertEqual(rc_al, 0, out_al)
+                rc_al_sh, _ = self.run_cli("ledger", "show", "--ledger", str(alias_ledger))
+                self.assertEqual(rc_al_sh, 0)
+            finally:
+                for child in alias_dir.iterdir():
+                    child.unlink()
+                alias_dir.rmdir()
+
 
 if __name__ == "__main__":
     unittest.main()
