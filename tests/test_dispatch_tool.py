@@ -2583,6 +2583,27 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(state["receipts"][REQ1]["conflicts"][0]["message_id"], "late_r1")
         self.assertNotIn(REQ2, state["receipts"])
 
+        # First-poll competing receipts on an unrecorded current round MUST persist ledger["receipts"][REQ1] with conflicts!
+        l_first_conf, _, _ = self.init_and_send_r1(ledger_name="first_poll_conf.json", mount_poller=False)
+        m_fc1 = make_receipt_gmail_json("fc_1", r_subj, make_receipt_body(in_reply_to=REQ1, request_id="fc_r1", verdict_line="review_verdict: approved"))
+        m_fc2 = make_receipt_gmail_json("fc_2", r_subj, make_receipt_body(in_reply_to=REQ1, request_id="fc_r2", verdict_line="review_verdict: changes_requested"))
+        rc, vr_fc = self.run_cli(
+            "verify-receipt", "--ledger", l_first_conf, "--peer-email", PEER_EMAIL,
+            "--search-json", self.write_json("fc_search.json", [{"id": "fc_1"}, {"id": "fc_2"}]),
+            "--search-max", "50",
+            "--gmail-json", self.write_json("fc_1.json", m_fc1),
+            "--gmail-json", self.write_json("fc_2.json", m_fc2),
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(vr_fc["dedup_status"], "conflict")
+        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", l_first_conf, "--verify-receipt-json", self.write_json("vr_fc.json", vr_fc))
+        self.assertEqual(rc, 0)
+        fc_state = json.loads(Path(l_first_conf).read_text())
+        self.assertTrue(fc_state["has_conflict"])
+        self.assertIn(REQ1, fc_state["receipts"])
+        self.assertEqual(fc_state["receipts"][REQ1]["status"], "conflict")
+        self.assertEqual(len(fc_state["receipts"][REQ1]["conflicts"]), 2)
+
         # Round 2 accepted -> early stop (stage_a_skipped_approved) -> closure -> accepted-receipt STILL valid!
         rcpt2_body = make_receipt_body(in_reply_to=REQ2, request_id="r2_rcpt_1", verdict_line="review_verdict: approved")
         m_r2 = make_receipt_gmail_json("rcpt_r2", r_subj, rcpt2_body)

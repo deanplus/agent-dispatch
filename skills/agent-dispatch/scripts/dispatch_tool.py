@@ -3209,7 +3209,11 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             if len(current_pairs) > 1 or existing.get("status") == "conflict":
                 groups[req_id] = current
             for rid, items in groups.items():
-                entry = existing if rid == req_id else ledger["receipts"].setdefault(rid, {})
+                if rid == req_id:
+                    ledger["receipts"][req_id] = existing
+                    entry = existing
+                else:
+                    entry = ledger["receipts"].setdefault(rid, {})
                 conflicts = entry.setdefault("conflicts", [])
                 known = {(m["message_id"], m["content_sha256"]) for m in conflicts}
                 for m in items:
