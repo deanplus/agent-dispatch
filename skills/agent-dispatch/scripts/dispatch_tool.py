@@ -3194,18 +3194,18 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             "effect_stages": dict(DEFAULT_EFFECT_STAGES),
         }
 
+        msgs = vr.get("messages") or []
+        current = [m for m in msgs if isinstance(m, dict) and m.get("classification") == "admitted_target"]
         seen = set(existing.get("seen_message_ids") or [])
-        for m in vr.get("messages") or []:
-            if isinstance(m, dict) and m.get("message_id") and m.get("classification") == "admitted_target":
-                seen.add(m["message_id"])
+        seen.update(m["message_id"] for m in current)
         existing["seen_message_ids"] = sorted(seen)
 
-        if dedup == "conflict":
-            groups = historical_conflicts(ledger, vr.get("messages") or [])
-            current = [m for m in vr.get("messages") or [] if m.get("classification") == "admitted_target"]
-            current_pairs = {(m["message_id"], m["content_sha256"]) for m in current}
-            if existing.get("accepted_message_id"):
-                current_pairs.add((existing["accepted_message_id"], existing["accepted_digest"]))
+        # Another writer may have accepted a different receipt since verify-receipt released its read lock.
+        current_pairs = {(m["message_id"], m["content_sha256"]) for m in current}
+        if existing.get("accepted_message_id"):
+            current_pairs.add((existing["accepted_message_id"], existing["accepted_digest"]))
+        if dedup == "conflict" or len(current_pairs) > 1:
+            groups = historical_conflicts(ledger, msgs)
             if len(current_pairs) > 1 or existing.get("status") == "conflict":
                 groups[req_id] = current
             for rid, items in groups.items():
@@ -3230,7 +3230,6 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         if existing.get("status") == "conflict" or ledger.get("has_conflict"):
             emit({"ok": False, "errors": ["hard conflict fence active; cannot overwrite conflict receipt"]}, 2)
 
-        msgs = vr.get("messages") or []
         has_invalid_candidate = any(isinstance(m, dict) and m.get("classification") == "invalid" for m in msgs)
         if dedup == "none" and not has_invalid_candidate and args.poll_id and RE_POLL_ID.fullmatch(args.poll_id):
             empty_polls = list(existing.get("seen_empty_poll_ids") or [])

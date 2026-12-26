@@ -2604,6 +2604,37 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(fc_state["receipts"][REQ1]["status"], "conflict")
         self.assertEqual(len(fc_state["receipts"][REQ1]["conflicts"]), 2)
 
+        # Two complete reads can both finish before either writer takes the lock.
+        race, _, _ = self.init_and_send_r1(ledger_name="split_poll.json", mount_poller=False)
+        scans = []
+        for msg in (m_fc1, m_fc2):
+            mid = msg["id"]
+            rc, scan = self.run_cli(
+                "verify-receipt", "--ledger", race, "--peer-email", PEER_EMAIL,
+                "--search-json", self.write_json(f"{mid}_search.json", [{"id": mid}]),
+                "--search-max", "50", "--gmail-json", self.write_json(f"{mid}.json", msg),
+            )
+            self.assertEqual(rc, 0, scan)
+            self.assertEqual(scan["dedup_status"], "new")
+            scans.append(scan)
+        for idx, scan in enumerate(scans):
+            rc, result = self.run_cli(
+                "ledger", "record-receipt", "--ledger", race,
+                "--verify-receipt-json", self.write_json(f"split_{idx}.json", scan),
+            )
+            self.assertEqual(rc, 0, result)
+            state = json.loads(Path(race).read_text())
+            if idx == 0:
+                first_proof = state["receipts"][REQ1]["acceptance_proof"]
+        entry = state["receipts"][REQ1]
+        self.assertTrue(state["has_conflict"])
+        self.assertEqual(entry["status"], "conflict")
+        self.assertEqual(entry["acceptance_proof"], first_proof)
+        self.assertEqual(entry["conflicts"], [
+            {k: scans[1]["sole_receipt"][k] for k in ("message_id", "content_sha256", "source_trust")}
+        ])
+        self.assertTrue(result["has_conflict"])
+
         # Round 2 accepted -> early stop (stage_a_skipped_approved) -> closure -> accepted-receipt STILL valid!
         rcpt2_body = make_receipt_body(in_reply_to=REQ2, request_id="r2_rcpt_1", verdict_line="review_verdict: approved")
         m_r2 = make_receipt_gmail_json("rcpt_r2", r_subj, rcpt2_body)
