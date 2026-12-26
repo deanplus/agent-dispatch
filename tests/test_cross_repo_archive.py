@@ -1,0 +1,512 @@
+"""End-to-end cross-repo integration tests (real dispatch_tool.py + real review-archive.mts) and offline stats tests.
+
+All fixtures are 100% synthetic and run inside an isolated temporary HOME and temporary Git repo,
+never touching the user's real archive or sending real mail.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_dispatch_tool import (
+    CONV_ID,
+    OWNER_EMAIL,
+    PEER_EMAIL,
+    TOOL,
+    b64url,
+    make_receipt_body,
+    make_receipt_gmail_json,
+    make_request_body,
+    make_sent_gmail_json,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ARCHIVE_CLI = Path.home() / ".agents" / "workflows" / "review-archive.mts"
+GROK_EMAIL = "grok@x.ai"
+
+# Self-contained synthetic copy of the 13-row anonymized benchmark sample
+SYNTHETIC_13_CSV = "\n".join(
+    [
+        "样本组,阶段,样本内版本序号,对端,对端传输轮,Gmail发出时间UTC,Gmail到信时间UTC,到信耗时秒,原始头部行数,回执状态,账本裁定",
+        "dual_review,proposal,1,dot,1,2026-12-25T16:00:18Z,2026-12-25T16:04:54Z,276,9,accepted,changes_requested",
+        "dual_review,proposal,1,grok,1,2026-12-25T16:00:34Z,2026-12-25T16:07:05Z,391,5,invalid_header,",
+        "dual_review,proposal,2,dot,2,2026-12-25T16:11:57Z,2026-12-25T16:15:50Z,233,9,accepted,changes_requested",
+        "dual_review,proposal,2,grok,2,2026-12-25T16:11:59Z,2026-12-25T16:15:57Z,238,5,invalid_header,",
+        "dual_review,proposal,3,dot,3,2026-12-25T16:19:48Z,2026-12-25T16:22:16Z,148,9,accepted,approved",
+        "dual_review,proposal,3,grok,3,2026-12-25T16:19:49Z,2026-12-25T16:24:33Z,284,5,invalid_header,",
+        "dual_review,proposal,4,dot,4,2026-12-25T16:29:02Z,2026-12-25T16:31:38Z,156,9,accepted,approved",
+        "dual_review,proposal,4,grok,4,2026-12-25T16:29:03Z,2026-12-25T16:33:27Z,264,5,invalid_header,",
+        "agent_dispatch,proposal,1,dot,1,2026-12-25T15:35:18Z,2026-12-25T15:39:05Z,227,9,accepted,changes_requested",
+        "agent_dispatch,proposal,2,dot,2,2026-12-25T15:43:25Z,2026-12-25T15:46:14Z,169,9,accepted,changes_requested",
+        "agent_dispatch,proposal,3,dot,3,2026-12-25T15:49:33Z,2026-12-25T15:51:45Z,132,9,accepted,approved",
+        "agent_dispatch,impl,1,dot,1,2026-12-25T16:12:25Z,2026-12-25T16:17:30Z,305,9,accepted,changes_requested",
+        "agent_dispatch,impl,2,dot,2,2026-12-25T16:28:21Z,2026-12-25T16:33:00Z,279,9,accepted,approved",
+    ]
+) + "\n"
+
+
+def _make_grok_auth(domain: str = "x.ai") -> list[str]:
+    return [
+        f"mx.google.com; dkim=pass header.i=@{domain} header.s=s1 header.b=SYNTH; "
+        f"spf=pass smtp.mailfrom=bounce@{domain}; dmarc=pass header.from={domain}"
+    ]
+
+
+class CrossRepoAndStatsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.iso_home = self.root / "home"
+        self.iso_home.mkdir(mode=0o700)
+        self.work_repo = self.root / "work_repo"
+        self.work_repo.mkdir(mode=0o700)
+        self.scratch = self.root / "scratch"
+        self.scratch.mkdir(mode=0o700)
+
+        # Install symlink to real agent-dispatch skill inside isolated HOME
+        skills_parent = self.iso_home / ".agents" / "skills"
+        skills_parent.mkdir(parents=True, mode=0o700)
+        (skills_parent / "agent-dispatch").symlink_to(REPO_ROOT / "skills" / "agent-dispatch")
+
+        self.env = {
+            "HOME": str(self.iso_home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=self.work_repo, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-qm", "c1", "--allow-empty"], cwd=self.work_repo, env=self.env, check=True)
+        self.c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.work_repo, env=self.env, text=True).strip()
+        subprocess.run(["git", "commit", "-qm", "c2", "--allow-empty"], cwd=self.work_repo, env=self.env, check=True)
+        self.c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.work_repo, env=self.env, text=True).strip()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write_json(self, name: str, obj: object) -> str:
+        p = self.scratch / name
+        p.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        p.chmod(0o600)
+        return str(p)
+
+    def write_text(self, name: str, content: str) -> str:
+        p = self.scratch / name
+        p.write_text(content, encoding="utf-8")
+        p.chmod(0o600)
+        return str(p)
+
+    def run_dispatch(self, *args: str) -> tuple[int, dict]:
+        proc = subprocess.run(
+            [sys.executable, str(TOOL), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=self.env,
+        )
+        self.assertTrue(proc.stdout.strip(), f"empty stdout; stderr={proc.stderr}")
+        return proc.returncode, json.loads(proc.stdout)
+
+    def run_archive(self, command: str, arg: str, payload: dict | None = None) -> tuple[int, dict]:
+        proc = subprocess.run(
+            ["node", "--experimental-strip-types", str(ARCHIVE_CLI.resolve()), command, arg],
+            cwd=self.work_repo,
+            env=self.env,
+            input=json.dumps(payload) if payload is not None else None,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertTrue(proc.stdout.strip(), f"empty archive stdout; stderr={proc.stderr}")
+        return proc.returncode, json.loads(proc.stdout)
+
+    def dispatch_one_lane(
+        self,
+        *,
+        ledger_root: Path,
+        slug: str,
+        peer_agent: str,
+        peer_email: str,
+        req_id: str,
+        mode: str,
+        review_id: str,
+        phase: str,
+        round_num: int,
+        target: str,
+        proposal_sha: str,
+        required_reviewers: list[str],
+        sent_msg_id: str,
+        sent_ms: int,
+        rcpt_msg_id: str,
+        rcpt_ms: int,
+        verdict_line: str,
+        prev_search_ids: list[str] | None = None,
+        initiated_at: str = "2026-12-25T16:00:00Z",
+        observed_at: str = "2026-12-25T16:04:00Z",
+    ) -> dict:
+        rc, lp = self.run_dispatch("ledger", "path", "--ledger-root", str(ledger_root), "--peer-email", peer_email, "--task-slug", slug, "--create-root")
+        self.assertEqual(rc, 0, lp)
+        ledger = lp["ledger_path"]
+        if not Path(ledger).exists():
+            rc, init_out = self.run_dispatch(
+                "ledger", "init", "--ledger-root", str(ledger_root), "--task-slug", slug, "--task-kind", "review",
+                "--owner-conversation-id", CONV_ID, "--peer-agent-id", peer_agent, "--peer-email", peer_email,
+                "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+            )
+            self.assertEqual(rc, 0, init_out)
+
+        revs_csv = ",".join(required_reviewers)
+        binding_line = (
+            f"Review-Binding-v1 review_id={review_id} phase={phase} round={round_num} "
+            f"target={target} proposal_sha256={proposal_sha} required_reviewers={revs_csv}"
+        )
+        subj = f"[DISPATCH][{slug}] Review {phase} R{round_num}"
+        r_subj = f"{subj} [receipt]"
+        req_body = make_request_body(slug=slug, request_id=req_id, to_agent=peer_agent, mode=mode, prose=f"{binding_line}\nInspect target.")
+        req_file = self.write_text(f"{req_id}_req.txt", req_body)
+        rc, lint = self.run_dispatch("lint-envelope", "--body-file", req_file, "--subject", subj, "--target-peer", peer_agent, "--require-review-binding")
+        self.assertEqual(rc, 0, lint)
+        req_sha = lint["body_sha256"]
+
+        rc, bs = self.run_dispatch(
+            "ledger", "begin-send", "--ledger", ledger, "--request-id", req_id, "--mode", mode,
+            "--reply-policy", "reply-once", "--expected-body-sha256", req_sha, "--initiated-at", initiated_at,
+        )
+        self.assertEqual(rc, 0, bs)
+
+        sent_msg = make_sent_gmail_json(sent_msg_id, subj, req_body, to_hdr=peer_email)
+        sent_msg["internalDate"] = str(sent_ms)
+        rc, vs = self.run_dispatch(
+            "verify-sent", "--gmail-json", self.write_json(f"{sent_msg_id}.json", sent_msg),
+            "--expected-from-email", OWNER_EMAIL, "--expected-to-email", peer_email,
+            "--expected-subject", subj, "--expected-task-slug", slug, "--expected-request-id", req_id,
+            "--expected-from", "antigravity", "--expected-to", peer_agent, "--expected-mode", mode,
+            "--expected-reply-policy", "reply-once", "--expected-body-sha256", req_sha,
+        )
+        self.assertEqual(rc, 0, vs)
+        rc, rs = self.run_dispatch("ledger", "record-send", "--ledger", ledger, "--verify-sent-json", self.write_json(f"vs_{sent_msg_id}.json", vs))
+        self.assertEqual(rc, 0, rs)
+
+        domain = peer_email.rsplit("@", 1)[1]
+        rcpt_id_short = f"{peer_agent[0]}_rcpt_{round_num}"
+        rcpt_body = make_receipt_body(
+            slug=slug, request_id=rcpt_id_short, in_reply_to=req_id, from_agent=peer_agent,
+            verdict_line=verdict_line,
+        )
+        rcpt_msg = make_receipt_gmail_json(
+            rcpt_msg_id, r_subj, rcpt_body, from_hdr=f"Peer <{peer_email}>", auth_results=_make_grok_auth(domain)
+        )
+        rcpt_msg["internalDate"] = str(rcpt_ms)
+        rcpt_json = self.write_json(f"{rcpt_msg_id}.json", rcpt_msg)
+        search_entries = [{"id": mid} for mid in (prev_search_ids or [])] + [{"id": rcpt_msg_id}]
+        search_json = self.write_json(f"search_{rcpt_msg_id}.json", search_entries)
+        exported_body = str(self.scratch / f"exp_{rcpt_msg_id}.txt")
+        rc, vr = self.run_dispatch(
+            "verify-receipt", "--ledger", ledger, "--peer-email", peer_email,
+            "--search-json", search_json, "--search-max", "50", "--gmail-json", rcpt_json,
+            "--out-accepted-body", exported_body,
+        )
+        self.assertEqual(rc, 0, vr)
+        self.assertTrue(Path(exported_body).exists())
+        vr_json = self.write_json(f"vr_{rcpt_msg_id}.json", vr)
+        rc, rr = self.run_dispatch("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_json, "--observed-at", observed_at)
+        self.assertEqual(rc, 0, rr)
+        return {
+            "ledger": ledger,
+            "vr_json": vr_json,
+            "body_file": exported_body,
+            "task_slug": slug,
+            "request_id": req_id,
+            "accepted_message_id": rcpt_msg_id,
+        }
+
+    @unittest.skipUnless(ARCHIVE_CLI.exists(), "shared review-archive.mts not installed")
+    def test_real_cross_repo_dual_review_false_pass_prevention_and_replay(self) -> None:
+        ledger_root = self.root / "ledger_root"
+        ledger_root.mkdir(mode=0o700)
+        prop_file = self.write_text("proposal.md", "Design proposal v1.\n")
+        prop_sha = hashlib.sha256(Path(prop_file).read_bytes()).hexdigest()
+
+        rc, init_ar = self.run_archive("init", "cross_repo_demo")
+        self.assertEqual(rc, 0, init_ar)
+        review_id = init_ar["review_id"]
+        summary_id = init_ar["summary_id"]
+
+        # 1. Historical 3 false-pass equivalents: 3 Grok 5-line merged-header replies NEVER produce exported body or archive pass
+        grok_slug = "xwire_plan"
+        rc, g_init = self.run_dispatch(
+            "ledger", "init", "--ledger-root", str(ledger_root), "--task-slug", grok_slug, "--task-kind", "review",
+            "--owner-conversation-id", CONV_ID, "--peer-agent-id", "grok", "--peer-email", GROK_EMAIL,
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+        )
+        self.assertEqual(rc, 0, g_init)
+        grok_bad_ledger = g_init["ledger_path"]
+        for rnum in (1, 2, 3):
+            req_id = f"g_r{rnum}_a1b2c{rnum}"
+            mode = "new" if rnum == 1 else "followup"
+            binding = (
+                f"Review-Binding-v1 review_id={review_id} phase=proposal round={rnum} "
+                f"target={self.c1} proposal_sha256={prop_sha} required_reviewers=dot,grok"
+            )
+            subj = f"[DISPATCH][{grok_slug}] Plan R{rnum}"
+            rbody = make_request_body(slug=grok_slug, request_id=req_id, to_agent="grok", mode=mode, prose=f"{binding}\nReview.")
+            rsha = hashlib.sha256(rbody.encode("utf-8")).hexdigest()
+            rc, _ = self.run_dispatch("ledger", "begin-send", "--ledger", grok_bad_ledger, "--request-id", req_id, "--mode", mode, "--reply-policy", "reply-once", "--expected-body-sha256", rsha)
+            self.assertEqual(rc, 0)
+            smsg = make_sent_gmail_json(f"gs_{rnum}", subj, rbody, to_hdr=GROK_EMAIL)
+            rc, vs = self.run_dispatch(
+                "verify-sent", "--gmail-json", self.write_json(f"gs_{rnum}.json", smsg),
+                "--expected-from-email", OWNER_EMAIL, "--expected-to-email", GROK_EMAIL,
+                "--expected-subject", subj, "--expected-task-slug", grok_slug, "--expected-request-id", req_id,
+                "--expected-from", "antigravity", "--expected-to", "grok", "--expected-mode", mode,
+                "--expected-reply-policy", "reply-once", "--expected-body-sha256", rsha,
+            )
+            self.assertEqual(rc, 0, vs)
+            rc, _ = self.run_dispatch("ledger", "record-send", "--ledger", grok_bad_ledger, "--verify-sent-json", self.write_json(f"gvs_{rnum}.json", vs))
+            self.assertEqual(rc, 0)
+
+            merged = (
+                "protocol: agent-dispatch/v1 kind: receipt\n"
+                f"task_slug: {grok_slug} request_id: gr_{rnum} in_reply_to: {req_id} from: grok\n"
+                "to: antigravity\nmode: new\nreply_policy: no-reply\n"
+            )
+            m_bad = make_receipt_gmail_json(f"gbad_{rnum}", f"{subj} [receipt]", merged, from_hdr=f"Grok <{GROK_EMAIL}>", auth_results=_make_grok_auth("x.ai"))
+            m_bad["payload"]["parts"][1]["body"]["data"] = b64url("<pre>review_verdict: approved</pre>")
+            exp_bad = self.scratch / f"exp_gbad_{rnum}.txt"
+            rc, vr_bad = self.run_dispatch(
+                "verify-receipt", "--ledger", grok_bad_ledger, "--peer-email", GROK_EMAIL,
+                "--search-json", self.write_json(f"gsrch_{rnum}.json", [{"id": f"gbad_{rnum}"}]),
+                "--search-max", "50", "--gmail-json", self.write_json(f"gbad_{rnum}.json", m_bad),
+                "--out-accepted-body", str(exp_bad),
+            )
+            self.assertEqual(rc, 0, vr_bad)
+            self.assertFalse(exp_bad.exists(), f"Grok 5-line merged round {rnum} must never export accepted body")
+            self.assertIn("line 1", vr_bad["messages"][0]["errors"][0])
+
+            # Attempting to force record into real review-archive.mts with candidate text MUST fail!
+            cand_file = self.write_text(f"cand_gbad_{rnum}.txt", merged)
+            vr_bad_p = self.write_json(f"gvr_bad_{rnum}.json", vr_bad)
+            rc, ar_fail = self.run_archive(
+                "record", review_id,
+                {
+                    "phase": "proposal", "round": 1, "attempt": 1, "reviewer": "grok", "target": self.c1,
+                    "session": f"{grok_slug}:gbad_{rnum}", "proposal_source": prop_file,
+                    "required_reviewers": ["dot", "grok"], "delivery_status": "delivered",
+                    "preservation": "verbatim", "coverage": "complete", "verdict": "pass",
+                    "findings_counts": {}, "source": cand_file,
+                    "dispatch_proof": {
+                        "mode": "ledger", "ledger": grok_bad_ledger, "verify_receipt_json": vr_bad_p,
+                        "task_slug": grok_slug, "request_id": req_id, "trusted_session_confirmed": True,
+                    },
+                },
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(ar_fail["error"], "dispatch_proof_rejected")
+
+        # 2. Full real dual-review (same task_slug across dot and grok, out-of-order: grok arrives first, then dot)
+        dual_slug = "dual_same_slug"
+        grok_lane = self.dispatch_one_lane(
+            ledger_root=ledger_root, slug=dual_slug, peer_agent="grok", peer_email=GROK_EMAIL,
+            req_id="g_p1_111111", mode="new", review_id=review_id, phase="proposal", round_num=1,
+            target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
+            sent_msg_id="sm_g1", sent_ms=1766678400000, rcpt_msg_id="rm_g1", rcpt_ms=1766678550000,
+            verdict_line="review_verdict: approved",
+            initiated_at="2026-12-25T16:00:00Z", observed_at="2026-12-25T16:02:30Z",
+        )
+        dot_lane = self.dispatch_one_lane(
+            ledger_root=ledger_root, slug=dual_slug, peer_agent="dot", peer_email=PEER_EMAIL,
+            req_id="d_p1_222222", mode="new", review_id=review_id, phase="proposal", round_num=1,
+            target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
+            sent_msg_id="sm_d1", sent_ms=1766678405000, rcpt_msg_id="rm_d1", rcpt_ms=1766678605000,
+            verdict_line="review_verdict: approved",
+            initiated_at="2026-12-25T16:00:05Z", observed_at="2026-12-25T16:03:25Z",
+        )
+
+        # Record Grok first via REAL review-archive.mts -> REAL dispatch_tool.py accepted-receipt
+        grok_attempt = {
+            "phase": "proposal", "round": 1, "attempt": 1, "reviewer": "grok", "target": self.c1,
+            "session": f"{dual_slug}:rm_g1", "proposal_source": prop_file,
+            "required_reviewers": ["dot", "grok"], "delivery_status": "delivered",
+            "preservation": "verbatim", "coverage": "complete", "verdict": "pass",
+            "findings_counts": {}, "source": grok_lane["body_file"],
+            "dispatch_proof": {
+                "mode": "ledger", "ledger": grok_lane["ledger"], "verify_receipt_json": grok_lane["vr_json"],
+                "task_slug": dual_slug, "request_id": "g_p1_111111", "trusted_session_confirmed": True,
+            },
+        }
+        rc, rec_g = self.run_archive("record", review_id, grok_attempt)
+        self.assertEqual(rc, 0, rec_g)
+
+        # Publishing with only Grok (missing Dot) MUST fail
+        rc, pub_missing = self.run_archive("publish", review_id, {
+            "fingerprint": rec_g["fingerprint"], "task": "dual", "author": "mixed", "body": "partial",
+            "final_target": self.c1, "required_targets": {"proposal": self.c1},
+            "final_verdict": "pass", "final_coverage": "complete",
+        })
+        self.assertEqual(rc, 1)
+        self.assertEqual(pub_missing["error"], "unreviewed_target")
+
+        # Record Dot second -> now both required reviewers passed!
+        rc, rec_d = self.run_archive("record", review_id, {
+            "phase": "proposal", "round": 1, "attempt": 2, "reviewer": "dot", "target": self.c1,
+            "session": f"{dual_slug}:rm_d1", "proposal_source": prop_file,
+            "required_reviewers": ["dot", "grok"], "delivery_status": "delivered",
+            "preservation": "verbatim", "coverage": "complete", "verdict": "pass",
+            "findings_counts": {}, "source": dot_lane["body_file"],
+            "dispatch_proof": {
+                "mode": "ledger", "ledger": dot_lane["ledger"], "verify_receipt_json": dot_lane["vr_json"],
+                "task_slug": dual_slug, "request_id": "d_p1_222222", "trusted_session_confirmed": True,
+            },
+        })
+        self.assertEqual(rc, 0, rec_d)
+
+        # Impl R1 (native codex -> final gemini) and publish
+        rc, rec_i = self.run_archive("record", review_id, {
+            "phase": "impl", "round": 1, "attempt": 1, "reviewer": "codex", "target": self.c2,
+            "session": "local-codex-1", "delivery_status": "delivered", "preservation": "verbatim",
+            "coverage": "complete", "verdict": "pass", "findings_counts": {}, "source": prop_file,
+        })
+        self.assertEqual(rc, 0, rec_i)
+        rc, pub_ok = self.run_archive("publish", review_id, {
+            "fingerprint": rec_i["fingerprint"], "task": "dual cross-repo review", "author": "mixed",
+            "body": "Verified dual proposal + impl.", "final_target": self.c2,
+            "required_targets": {"proposal": self.c1, "impl": self.c2},
+            "final_verdict": "pass", "final_coverage": "complete",
+        })
+        self.assertEqual(rc, 0, pub_ok)
+        rc, ver_ok = self.run_archive("verify", review_id)
+        self.assertEqual(rc, 0, ver_ok)
+        rc, sum_ok = self.run_archive("verify-summary", summary_id)
+        self.assertEqual(rc, 0, sum_ok)
+
+        # Verify zero temp paths / emails leaked into archive state or anonymized summary
+        summary_text = Path(pub_ok["summary"]).read_text(encoding="utf-8")
+        for forbidden in (PEER_EMAIL, GROK_EMAIL, OWNER_EMAIL, str(self.scratch), str(ledger_root)):
+            self.assertNotIn(forbidden, summary_text)
+
+        # Post-cleanup exact replay backfill after deleting live ledger & verify_receipt JSON
+        Path(grok_lane["ledger"]).unlink()
+        Path(grok_lane["vr_json"]).unlink()
+        rc, replay_ok = self.run_archive("record", review_id, grok_attempt)
+        self.assertEqual(rc, 0, replay_ok)
+        self.assertEqual(replay_ok["status"], "archived")
+
+    def test_offline_stats_13_row_replay_and_ledger_aggregation(self) -> None:
+        # 1. 13-row anonymized CSV replay (synthetic + real file if present)
+        syn_csv = self.write_text("sample_13.csv", SYNTHETIC_13_CSV)
+        csv_targets = [syn_csv]
+        real_csv = REPO_ROOT / "docs" / "feedback" / "2026-12-26-dispatch-sample.csv"
+        if real_csv.is_file():
+            csv_targets.append(str(real_csv))
+
+        for target_csv in csv_targets:
+            rc, st = self.run_dispatch("stats", "--csv", target_csv)
+            self.assertEqual(rc, 0, st)
+            dual = st["historical_csv"]["by_group"]["dual_review"]
+            self.assertEqual(dual["sample_versions"], 4)
+            self.assertEqual(dual["lanes"], 8)
+            self.assertEqual(dual["accepted"], 4)
+            self.assertEqual(dual["all_lanes_accepted_versions"], 0)
+            self.assertEqual(dual["by_peer"]["dot"]["median_arrival_seconds"], 194.5)
+            self.assertEqual(dual["by_peer"]["grok"]["median_arrival_seconds"], 274.0)
+            self.assertIsNone(dual["by_peer"]["grok"]["accepted_median_arrival_seconds"])
+            self.assertEqual(dual["by_peer"]["grok"]["status_breakdown"].get("invalid_header"), 4)
+
+            ad = st["historical_csv"]["by_group"]["agent_dispatch"]
+            self.assertEqual(ad["lanes"], 5)
+            self.assertEqual(ad["accepted"], 5)
+            self.assertEqual(ad["by_peer"]["dot"]["median_arrival_seconds"], 227.0)
+
+        # Deduplication when same CSV passed twice
+        rc, st_dup = self.run_dispatch("stats", "--csv", syn_csv, "--csv", syn_csv)
+        self.assertEqual(rc, 0, st_dup)
+        self.assertEqual(st_dup["historical_csv"]["duplicate_rows_skipped"], 13)
+        self.assertEqual(st_dup["historical_csv"]["overall"]["sample_count"], 13)
+
+        # 2. Ledger stats: dual review (2 distinct peers != retry), same-peer retry, missing timing, negative delta,
+        # unconfirmed pending_send, no-reply excluded from acceptance denominator, and --out-csv zero PII
+        lroot = self.root / "stats_ledgers"
+        lroot.mkdir(mode=0o700)
+        rid = "2026-12-26-stats_demo-a1b2"
+        prop_sha = "e" * 64
+
+        d1 = self.dispatch_one_lane(
+            ledger_root=lroot, slug="st_dual", peer_agent="dot", peer_email=PEER_EMAIL,
+            req_id="sd_r1_111111", mode="new", review_id=rid, phase="proposal", round_num=1,
+            target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
+            sent_msg_id="s_sd1", sent_ms=1766678400000, rcpt_msg_id="r_sd1", rcpt_ms=1766678500000,
+            verdict_line="review_verdict: changes_requested",
+            initiated_at="2026-12-25T16:00:00Z", observed_at="2026-12-25T16:01:40Z",
+        )
+        # Same peer (dot) sends a retry in the SAME business round (proposal R1)
+        self.dispatch_one_lane(
+            ledger_root=lroot, slug="st_dual", peer_agent="dot", peer_email=PEER_EMAIL,
+            req_id="sd_r2_222222", mode="followup", review_id=rid, phase="proposal", round_num=1,
+            target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
+            sent_msg_id="s_sd2", sent_ms=1766678550000, rcpt_msg_id="r_sd2", rcpt_ms=1766678670000,
+            verdict_line="review_verdict: approved", prev_search_ids=["r_sd1"],
+            initiated_at="2026-12-25T16:02:30Z", observed_at="2026-12-25T16:04:30Z",
+        )
+        # Second reviewer (grok) in SAME business round -> NOT a retry!
+        g1 = self.dispatch_one_lane(
+            ledger_root=lroot, slug="st_dual", peer_agent="grok", peer_email=GROK_EMAIL,
+            req_id="sg_r1_333333", mode="new", review_id=rid, phase="proposal", round_num=1,
+            target=self.c1, proposal_sha=prop_sha, required_reviewers=["dot", "grok"],
+            sent_msg_id="s_sg1", sent_ms=1766678405000, rcpt_msg_id="r_sg1", rcpt_ms=1766678605000,
+            verdict_line="review_verdict: changes_requested",
+            initiated_at="2026-12-25T16:00:05Z", observed_at="2026-12-25T16:03:25Z",
+        )
+        # Unconfirmed pending_send on another ledger (must NOT enter acceptance denominator)
+        rc, l_pend = self.run_dispatch(
+            "ledger", "init", "--ledger-root", str(lroot), "--task-slug", "st_pending", "--task-kind", "non_review",
+            "--owner-conversation-id", CONV_ID, "--peer-agent-id", "dot", "--peer-email", PEER_EMAIL,
+            "--owner-email", OWNER_EMAIL, "--dispatch-date-minus-1d", "2026/12/24",
+        )
+        self.assertEqual(rc, 0, l_pend)
+        rc, _ = self.run_dispatch(
+            "ledger", "begin-send", "--ledger", l_pend["ledger_path"], "--request-id", "sp_1_444444",
+            "--mode", "new", "--reply-policy", "reply-once",
+        )
+        self.assertEqual(rc, 0)
+
+        out_csv = self.scratch / "anon_stats.csv"
+        rc, st_all = self.run_dispatch(
+            "stats", "--ledger", d1["ledger"], "--ledger", d1["ledger"], "--ledger", g1["ledger"],
+            "--ledger", l_pend["ledger_path"], "--csv", syn_csv, "--out-csv", str(out_csv),
+        )
+        self.assertEqual(rc, 0, st_all)
+        ld = st_all["ledgers"]
+        # Passing d1 twice skips 2 duplicate observations; total confirmed requests = 3 (dot x2 + grok x1)
+        self.assertEqual(ld["duplicate_observations_skipped"], 2)
+        self.assertEqual(ld["unconfirmed_pending_sends"], 1)
+        self.assertEqual(ld["overall"]["sample_count"], 3)
+        self.assertEqual(ld["overall"]["accepted_count"], 3)
+        self.assertEqual(ld["same_peer_retries"], 1)
+        self.assertEqual(len(ld["group_rounds"]), 1)
+        gr = ld["group_rounds"][0]
+        self.assertTrue(gr["quorum_complete"])
+        self.assertFalse(gr["business_passed"])
+        self.assertEqual(gr["completion_status"], "quorum_complete_not_approved")
+        self.assertEqual(gr["same_peer_retries"], 1)
+        self.assertIsNotNone(gr["parallel_completion_seconds"])
+
+        # CSV output is 0600 and contains zero emails/paths/bodies
+        self.assertTrue(out_csv.exists())
+        self.assertEqual(out_csv.stat().st_mode & 0o777, 0o600)
+        csv_text = out_csv.read_text(encoding="utf-8")
+        for forbidden in (PEER_EMAIL, GROK_EMAIL, OWNER_EMAIL, "Inspect target"):
+            self.assertNotIn(forbidden, csv_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

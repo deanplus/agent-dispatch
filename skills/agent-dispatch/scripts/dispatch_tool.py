@@ -13,13 +13,16 @@ import argparse
 import base64
 import binascii
 from contextlib import contextmanager
+import csv
 from datetime import datetime, timezone
 import errno
 import hashlib
+import io
 import json
 import os
 import re
 import stat
+from statistics import median
 import sys
 import tempfile
 from email.headerregistry import HeaderRegistry
@@ -3561,6 +3564,466 @@ def cmd_ledger_show(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 5: stats (offline read-only anonymized statistics & CSV replay)
+# ---------------------------------------------------------------------------
+
+ROUND_LIMITS = {
+    "proposal": 3,
+    "batch_impl_and_final": 5,
+    "combined_final": 3,
+    "transport_slug_cap": 5,
+}
+
+
+def _iso_to_epoch_sec(ts: Any) -> float | None:
+    parsed = parse_utc_iso(ts)
+    if parsed is None:
+        return None
+    try:
+        return datetime.fromisoformat(parsed[:-1] + "+00:00").timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _safe_median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    m = median(values)
+    return round(float(m), 3)
+
+
+def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    reply_once_rows = [r for r in rows if r["reply_policy"] == "reply-once"]
+    no_reply_rows = [r for r in rows if r["reply_policy"] != "reply-once"]
+    denom = len(reply_once_rows)
+    accepted = sum(1 for r in reply_once_rows if r["status"] == "accepted")
+    incomplete = sum(1 for r in reply_once_rows if r["status"] != "accepted")
+    conflicts = sum(1 for r in reply_once_rows if r["status"] == "conflict")
+    missing_timing = sum(1 for r in reply_once_rows if r["missing_timing"])
+    neg_anomalies = sum(1 for r in reply_once_rows if r["timing_anomaly"] == "negative_arrival_delta")
+    valid_arrivals = [
+        r["arrival_seconds"]
+        for r in reply_once_rows
+        if isinstance(r["arrival_seconds"], (int, float)) and r["timing_anomaly"] is None
+    ]
+    accepted_arrivals = [
+        r["arrival_seconds"]
+        for r in reply_once_rows
+        if r["status"] == "accepted" and isinstance(r["arrival_seconds"], (int, float)) and r["timing_anomaly"] is None
+    ]
+    poll_counts = [r["empty_poll_count"] for r in reply_once_rows if isinstance(r["empty_poll_count"], int)]
+    status_breakdown: dict[str, int] = {}
+    for r in reply_once_rows:
+        st = str(r["status"])
+        status_breakdown[st] = status_breakdown.get(st, 0) + 1
+    return {
+        "sample_count": denom,
+        "no_reply_count": len(no_reply_rows),
+        "accepted_count": accepted,
+        "acceptance_rate": round(accepted / denom, 4) if denom > 0 else None,
+        "incomplete_count": incomplete,
+        "conflict_count": conflicts,
+        "status_breakdown": status_breakdown,
+        "missing_timing_count": missing_timing,
+        "negative_timing_anomaly_count": neg_anomalies,
+        "median_arrival_seconds": _safe_median(valid_arrivals),
+        "accepted_median_arrival_seconds": _safe_median(accepted_arrivals),
+        "total_empty_polls": sum(poll_counts) if poll_counts else None,
+    }
+
+
+def cmd_stats(args: argparse.Namespace) -> None:
+    ledger_paths: list[str] = list(args.ledger or [])
+    csv_paths: list[str] = list(args.csv or [])
+    if not ledger_paths and not csv_paths:
+        emit({"ok": False, "errors": ["stats requires at least one --ledger or --csv input"]}, 2)
+
+    # 1. Read ledgers under LOCK_SH | LOCK_NB and deduplicate by (task_slug, peer_agent_id, request_id)
+    seen_ledger_keys: set[tuple[str, str, str]] = set()
+    seen_pending_keys: set[tuple[str, str, str]] = set()
+    ledger_dup_skipped = 0
+    unconfirmed_pending_sends = 0
+    ledger_rows: list[dict[str, Any]] = []
+
+    for lpath in ledger_paths:
+        with ledger_lock(lpath, exclusive=False) as ledger_real:
+            ledger = require_ledger(ledger_real)
+            slug = str(ledger.get("task_slug") or "")
+            peer = str(ledger.get("peer_agent_id") or "")
+            task_state = str(ledger.get("task_state") or "active")
+            sent_reqs = ledger.get("sent_requests") or {}
+            receipts = ledger.get("receipts") or {}
+            pending = ledger.get("pending_send")
+            if (
+                isinstance(pending, dict)
+                and pending.get("next_round_sent_state") in {"awaiting_confirmation", "unknown"}
+                and isinstance(pending.get("request_id"), str)
+                and pending["request_id"] not in (sent_reqs if isinstance(sent_reqs, dict) else {})
+            ):
+                pkey = (slug, peer, pending["request_id"])
+                if pkey not in seen_pending_keys:
+                    seen_pending_keys.add(pkey)
+                    unconfirmed_pending_sends += 1
+            if not isinstance(sent_reqs, dict):
+                continue
+            for req_id, srec in sent_reqs.items():
+                if not isinstance(srec, dict) or srec.get("sent_label_verified") is not True:
+                    continue
+                dedup_key = (slug, peer, req_id)
+                if dedup_key in seen_ledger_keys:
+                    ledger_dup_skipped += 1
+                    continue
+                seen_ledger_keys.add(dedup_key)
+
+                hdrs = srec.get("headers") or {}
+                reply_policy = str(hdrs.get("reply_policy") or "reply-once")
+                t_round = srec.get("transport_round") if isinstance(srec.get("transport_round"), int) else srec.get("round")
+                rb = srec.get("review_binding") if isinstance(srec.get("review_binding"), dict) else None
+                group_id = rb["review_id"] if rb else (srec.get("group_id") or ledger.get("group_id"))
+                phase = rb["phase"] if rb else None
+                b_round = rb["round"] if rb else None
+                req_reviewers = rb["required_reviewers"] if rb else None
+
+                rrec = receipts.get(req_id) if isinstance(receipts, dict) else None
+                has_conflict = isinstance(rrec, dict) and rrec.get("status") == "conflict"
+                accepted = isinstance(rrec, dict) and bool(rrec.get("accepted_message_id")) and not has_conflict
+                if reply_policy == "no-reply":
+                    status = "no_reply"
+                elif has_conflict:
+                    status = "conflict"
+                elif accepted:
+                    status = "accepted"
+                elif task_state == "cancelled":
+                    status = "cancelled"
+                else:
+                    status = "incomplete"
+
+                verdict = rrec.get("review_verdict") if (accepted and isinstance(rrec, dict)) else None
+                sent_ms = srec.get("sent_internal_date_ms")
+                if isinstance(sent_ms, bool) or not isinstance(sent_ms, int) or sent_ms < 0:
+                    sent_ms = None
+                recv_ms = rrec.get("received_internal_date_ms") if isinstance(rrec, dict) else None
+                if isinstance(recv_ms, bool) or not isinstance(recv_ms, int) or recv_ms < 0:
+                    recv_ms = None
+
+                arrival_sec: float | None = None
+                timing_anomaly: str | None = None
+                if sent_ms is not None and recv_ms is not None:
+                    delta = (recv_ms - sent_ms) / 1000.0
+                    if delta < 0:
+                        timing_anomaly = "negative_arrival_delta"
+                    else:
+                        arrival_sec = round(delta, 3)
+
+                missing_timing = reply_policy == "reply-once" and accepted and arrival_sec is None and timing_anomaly is None
+                epc = rrec.get("empty_poll_count") if isinstance(rrec, dict) else None
+                if isinstance(epc, bool) or not isinstance(epc, int) or epc < 0:
+                    epc = None
+
+                init_epoch = _iso_to_epoch_sec(srec.get("initiated_at_utc"))
+                if init_epoch is None and sent_ms is not None:
+                    init_epoch = sent_ms / 1000.0
+                acc_epoch = _iso_to_epoch_sec(rrec.get("accepted_at_utc")) if (accepted and isinstance(rrec, dict)) else None
+                if acc_epoch is None and accepted and recv_ms is not None:
+                    acc_epoch = recv_ms / 1000.0
+
+                ledger_rows.append(
+                    {
+                        "source_kind": "ledger",
+                        "channel": "email",
+                        "group_id": group_id,
+                        "phase": phase,
+                        "business_round": b_round,
+                        "required_reviewers": req_reviewers,
+                        "peer": peer,
+                        "transport_round": t_round,
+                        "reply_policy": reply_policy,
+                        "status": status,
+                        "verdict": verdict,
+                        "arrival_seconds": arrival_sec,
+                        "timing_anomaly": timing_anomaly,
+                        "missing_timing": missing_timing,
+                        "empty_poll_count": epc,
+                        "init_epoch": init_epoch,
+                        "acc_epoch": acc_epoch,
+                    }
+                )
+
+    # Compute ledger breakdowns (bound group rounds vs unbound lanes, retries vs distinct reviewers)
+    ledger_by_cpp: dict[str, list[dict[str, Any]]] = {}
+    bound_rounds: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+    unbound_lanes = 0
+    for row in ledger_rows:
+        cpp_key = f"{row['channel']}|{row['peer']}|{row['phase'] or 'unbound'}"
+        ledger_by_cpp.setdefault(cpp_key, []).append(row)
+        if row["group_id"] and row["phase"] and isinstance(row["business_round"], int):
+            bound_rounds.setdefault((row["group_id"], row["phase"], row["business_round"]), []).append(row)
+        else:
+            unbound_lanes += 1
+
+    group_round_summaries: list[dict[str, Any]] = []
+    total_same_peer_retries = 0
+    for (gid, ph, br), rlist in sorted(bound_rounds.items()):
+        ro_rows = [r for r in rlist if r["reply_policy"] == "reply-once"]
+        by_peer: dict[str, list[dict[str, Any]]] = {}
+        for r in ro_rows:
+            by_peer.setdefault(r["peer"], []).append(r)
+        retries = sum(max(0, len(plist) - 1) for plist in by_peer.values())
+        total_same_peer_retries += retries
+
+        req_revs = None
+        for r in ro_rows:
+            if isinstance(r["required_reviewers"], list):
+                req_revs = r["required_reviewers"]
+                break
+
+        quorum_complete = False
+        business_passed = False
+        completion_status = "unbound_quorum"
+        parallel_completion_sec: float | None = None
+        parallel_timing_anomaly: str | None = None
+
+        if req_revs:
+            accepted_by_peer: dict[str, dict[str, Any]] = {}
+            for m in req_revs:
+                m_acc = [r for r in by_peer.get(m, []) if r["status"] == "accepted"]
+                if m_acc:
+                    accepted_by_peer[m] = m_acc[-1]
+            quorum_complete = len(accepted_by_peer) == len(req_revs)
+            business_passed = quorum_complete and all(accepted_by_peer[m]["verdict"] == "approved" for m in req_revs)
+            if business_passed:
+                completion_status = "business_passed"
+            elif quorum_complete:
+                completion_status = "quorum_complete_not_approved"
+            else:
+                completion_status = "quorum_incomplete"
+
+            if quorum_complete:
+                starts = [r["init_epoch"] for r in ro_rows if r["peer"] in req_revs and r["init_epoch"] is not None]
+                ends = [accepted_by_peer[m]["acc_epoch"] for m in req_revs if accepted_by_peer[m]["acc_epoch"] is not None]
+                if len(starts) >= len(req_revs) and len(ends) == len(req_revs):
+                    span = max(ends) - min(starts)
+                    if span < 0:
+                        parallel_timing_anomaly = "negative_parallel_span"
+                    else:
+                        parallel_completion_sec = round(span, 3)
+
+        group_round_summaries.append(
+            {
+                "group_id": gid,
+                "phase": ph,
+                "business_round": br,
+                "required_reviewers": req_revs,
+                "dispatched_requests": len(ro_rows),
+                "distinct_peers": sorted(by_peer.keys()),
+                "same_peer_retries": retries,
+                "quorum_complete": quorum_complete,
+                "business_passed": business_passed,
+                "completion_status": completion_status,
+                "parallel_completion_seconds": parallel_completion_sec,
+                "parallel_timing_anomaly": parallel_timing_anomaly,
+            }
+        )
+
+    ledger_summary = {
+        "input_ledgers": len(ledger_paths),
+        "duplicate_observations_skipped": ledger_dup_skipped,
+        "unconfirmed_pending_sends": unconfirmed_pending_sends,
+        "overall": _summarize_bucket(ledger_rows),
+        "bound_business_rounds": len(group_round_summaries),
+        "unbound_lanes": unbound_lanes,
+        "same_peer_retries": total_same_peer_retries if group_round_summaries else None,
+        "by_channel_peer_phase": {k: _summarize_bucket(v) for k, v in sorted(ledger_by_cpp.items())},
+        "group_rounds": group_round_summaries,
+    }
+
+    # 2. Read historical anonymized CSVs (strictly separated from ledgers!)
+    seen_csv_keys: set[tuple[str, str, str, str, str]] = set()
+    csv_dup_skipped = 0
+    csv_rows: list[dict[str, Any]] = []
+
+    for cpath in csv_paths:
+        try:
+            raw_bytes = read_safe_bytes(cpath, require_0600=False)
+            raw_text = raw_bytes.decode("utf-8-sig", errors="strict")
+        except (UnsafePathError, UnicodeDecodeError) as exc:
+            emit({"ok": False, "errors": [f"failed to read CSV {cpath}: {exc}"]}, 2)
+        reader = csv.DictReader(io.StringIO(raw_text))
+        for raw_row in reader:
+            if not isinstance(raw_row, dict):
+                continue
+            grp = (raw_row.get("样本组") or raw_row.get("sample_group") or "").strip()
+            ph = (raw_row.get("阶段") or raw_row.get("phase") or "").strip()
+            ver = (raw_row.get("样本内版本序号") or raw_row.get("sample_version") or "").strip()
+            peer = (raw_row.get("对端") or raw_row.get("peer") or "").strip()
+            t_round_s = (raw_row.get("对端传输轮") or raw_row.get("transport_round") or "").strip()
+            if not (grp and ph and ver and peer and t_round_s):
+                emit({"ok": False, "errors": [f"CSV row missing required dedup key fields in {cpath}: {raw_row!r}"]}, 2)
+            ckey = (grp, ph, ver, peer, t_round_s)
+            if ckey in seen_csv_keys:
+                csv_dup_skipped += 1
+                continue
+            seen_csv_keys.add(ckey)
+
+            status_raw = (raw_row.get("回执状态") or raw_row.get("receipt_status") or "").strip() or "incomplete"
+            verdict_raw = (raw_row.get("账本裁定") or raw_row.get("verdict") or "").strip() or None
+            arr_raw = (raw_row.get("到信耗时秒") or raw_row.get("arrival_seconds") or "").strip()
+            arr_val: float | None = None
+            t_anom: str | None = None
+            if arr_raw:
+                try:
+                    parsed_arr = float(arr_raw)
+                    if parsed_arr < 0:
+                        t_anom = "negative_arrival_delta"
+                    else:
+                        arr_val = round(parsed_arr, 3)
+                except ValueError:
+                    t_anom = "invalid_arrival_value"
+            else:
+                # Fallback to UTC columns if arrival_seconds column was omitted
+                s_ep = _iso_to_epoch_sec(raw_row.get("Gmail发出时间UTC") or raw_row.get("sent_utc"))
+                r_ep = _iso_to_epoch_sec(raw_row.get("Gmail到信时间UTC") or raw_row.get("received_utc"))
+                if s_ep is not None and r_ep is not None:
+                    delta = r_ep - s_ep
+                    if delta < 0:
+                        t_anom = "negative_arrival_delta"
+                    else:
+                        arr_val = round(delta, 3)
+
+            csv_rows.append(
+                {
+                    "source_kind": "historical_csv",
+                    "channel": "email",
+                    "group_id": grp,
+                    "phase": ph,
+                    "sample_version": ver,
+                    "peer": peer,
+                    "transport_round": int(t_round_s) if re.fullmatch(r"[0-9]+", t_round_s) else t_round_s,
+                    "reply_policy": "reply-once",
+                    "status": status_raw,
+                    "verdict": verdict_raw,
+                    "arrival_seconds": arr_val,
+                    "timing_anomaly": t_anom,
+                    "missing_timing": arr_val is None and t_anom is None,
+                    "empty_poll_count": None,
+                }
+            )
+
+    csv_by_group: dict[str, dict[str, Any]] = {}
+    csv_by_cpp: dict[str, list[dict[str, Any]]] = {}
+    for row in csv_rows:
+        cpp_key = f"{row['channel']}|{row['peer']}|{row['phase']}"
+        csv_by_cpp.setdefault(cpp_key, []).append(row)
+
+    groups_map: dict[str, list[dict[str, Any]]] = {}
+    for row in csv_rows:
+        groups_map.setdefault(row["group_id"], []).append(row)
+
+    for grp, glist in sorted(groups_map.items()):
+        ver_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        peer_map: dict[str, list[dict[str, Any]]] = {}
+        for r in glist:
+            ver_map.setdefault((r["phase"], r["sample_version"]), []).append(r)
+            peer_map.setdefault(r["peer"], []).append(r)
+        all_lanes_acc = sum(
+            1 for vrows in ver_map.values() if vrows and all(vr["status"] == "accepted" for vr in vrows)
+        )
+        csv_by_group[grp] = {
+            "sample_versions": len(ver_map),
+            "sample_version_is_not_approved_round_limit": True,
+            "lanes": len(glist),
+            "accepted": sum(1 for r in glist if r["status"] == "accepted"),
+            "all_lanes_accepted_versions": all_lanes_acc,
+            "overall": _summarize_bucket(glist),
+            "by_peer": {p: _summarize_bucket(prows) for p, prows in sorted(peer_map.items())},
+        }
+
+    csv_summary = {
+        "input_csvs": len(csv_paths),
+        "duplicate_rows_skipped": csv_dup_skipped,
+        "sample_version_is_not_approved_round_limit": True,
+        "overall": _summarize_bucket(csv_rows),
+        "by_group": csv_by_group,
+        "by_channel_peer_phase": {k: _summarize_bucket(v) for k, v in sorted(csv_by_cpp.items())},
+    }
+
+    # 3. Optional anonymized CSV output (zero body, zero addresses, zero credentials)
+    out_csv_written: str | None = None
+    if args.out_csv:
+        buf = io.StringIO()
+        fieldnames = [
+            "source_kind",
+            "channel",
+            "group_id",
+            "phase",
+            "round_or_sample_version",
+            "peer",
+            "transport_round",
+            "reply_policy",
+            "status",
+            "verdict",
+            "arrival_seconds",
+            "timing_anomaly",
+            "empty_poll_count",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for r in ledger_rows:
+            writer.writerow(
+                {
+                    "source_kind": r["source_kind"],
+                    "channel": r["channel"],
+                    "group_id": r["group_id"] or "",
+                    "phase": r["phase"] or "",
+                    "round_or_sample_version": "" if r["business_round"] is None else r["business_round"],
+                    "peer": r["peer"],
+                    "transport_round": "" if r["transport_round"] is None else r["transport_round"],
+                    "reply_policy": r["reply_policy"],
+                    "status": r["status"],
+                    "verdict": r["verdict"] or "",
+                    "arrival_seconds": "" if r["arrival_seconds"] is None else r["arrival_seconds"],
+                    "timing_anomaly": r["timing_anomaly"] or "",
+                    "empty_poll_count": "" if r["empty_poll_count"] is None else r["empty_poll_count"],
+                }
+            )
+        for r in csv_rows:
+            writer.writerow(
+                {
+                    "source_kind": r["source_kind"],
+                    "channel": r["channel"],
+                    "group_id": r["group_id"],
+                    "phase": r["phase"],
+                    "round_or_sample_version": r["sample_version"],
+                    "peer": r["peer"],
+                    "transport_round": r["transport_round"],
+                    "reply_policy": r["reply_policy"],
+                    "status": r["status"],
+                    "verdict": r["verdict"] or "",
+                    "arrival_seconds": "" if r["arrival_seconds"] is None else r["arrival_seconds"],
+                    "timing_anomaly": r["timing_anomaly"] or "",
+                    "empty_poll_count": "",
+                }
+            )
+        try:
+            written_path = write_exclusive_private_file(args.out_csv, buf.getvalue())
+            out_csv_written = str(written_path)
+        except UnsafePathError as exc:
+            emit({"ok": False, "error_code": "unsafe_out_csv", "errors": [str(exc)]}, 2)
+
+    emit(
+        {
+            "ok": True,
+            "stats_schema_version": "dispatch-stats-v1",
+            "round_limits": ROUND_LIMITS,
+            "ledgers": ledger_summary,
+            "historical_csv": csv_summary,
+            "out_csv": out_csv_written,
+        },
+        0,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
 
@@ -3735,6 +4198,16 @@ def build_parser() -> argparse.ArgumentParser:
     lsh = lsub.add_parser("show")
     lsh.add_argument("--ledger", required=True)
     lsh.set_defaults(func=cmd_ledger_show)
+
+    # stats
+    pst = sub.add_parser(
+        "stats",
+        help="Offline read-only anonymized dispatch statistics across ledgers and optional historical CSVs.",
+    )
+    pst.add_argument("--ledger", action="append", default=[])
+    pst.add_argument("--csv", action="append", default=[])
+    pst.add_argument("--out-csv")
+    pst.set_defaults(func=cmd_stats)
 
     return p
 
