@@ -543,8 +543,9 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         rc, separate = self.run_dispatch(
             "stats", "--ledger", d1["ledger"], "--ledger", self.write_json("other.json", other),
         )
-        self.assertEqual(rc, 0, separate)
-        self.assertEqual(separate["ledgers"]["overall"]["sample_count"], 4)
+        # Changing the recipient cannot create a second owner/provider identity.
+        self.assertEqual(rc, 2, separate)
+        self.assertIn("inconsistent ledger snapshots", separate["errors"][0])
         self.assertNotIn(other["peer_email"], json.dumps(separate))
         stale = self.write_json("outdated.json", dict(dot, receipts={}))
         for first, second in ((d1["ledger"], stale), (stale, d1["ledger"])):
@@ -917,6 +918,7 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         rc, st_can = self.run_dispatch("stats", "--ledger", l_can, "--ledger", l_b, "--cutoff-utc", iso_at(40))
         self.assertEqual(rc, 0, st_can)
         self.assertEqual(st_can["ledgers"]["overall"]["accepted_count"], 2)
+        self.assertIn("undated_cancellation", st_can["ledgers"]["cutoff_limitations"])
         gr_can = st_can["ledgers"]["group_rounds"][0]
         self.assertEqual(gr_can["per_send_accepted"], 2)
         self.assertEqual(gr_can["required_lanes_latest_accepted"], 1)
@@ -942,6 +944,79 @@ class CrossRepoAndStatsTests(unittest.TestCase):
             self.assertEqual(segs[sname]["known_count"], 0, sname)
             self.assertEqual(segs[sname]["anomaly_count"], 1, sname)
             self.assertIsNone(segs[sname]["median_seconds"], sname)
+
+        # A later confirmation cannot enter the denominator at provider SENT time.
+        delayed = json.loads(Path(l_a).read_text())
+        retry = delayed["sent_requests"]["a2_000002"]
+        retry["send_confirmed_at_utc"] = iso_at(25).replace("Z", ".500Z")
+        delayed["receipts"]["a1_000001"] = mk_rcpt("first", 8, 9, 10)
+        delayed["receipts"]["a1_000001"]["empty_poll_count"] = 7
+        path = self.write_json("delayed.json", delayed)
+        for fraction, count in (("499", 2), ("500", 3)):
+            cutoff = iso_at(25).replace("Z", f".{fraction}Z")
+            rc, result = self.run_dispatch("stats", "--ledger", path, "--ledger", l_b, "--cutoff-utc", cutoff)
+            self.assertEqual(rc, 0, result)
+            summary = result["ledgers"]
+            self.assertEqual(summary["overall"]["sample_count"], count)
+            self.assertEqual(summary["unconfirmed_pending_sends"], 3 - count)
+            self.assertIsNone(summary["overall"]["total_empty_polls"])
+            self.assertFalse(summary["group_rounds"][0]["quorum_complete"])
+
+        # Cross-task reuse is still ambiguous, including receipt-derived timing.
+        other = json.loads(Path(l_dup2).read_text())
+        other["task_slug"] = "another"
+        rc, result = self.run_dispatch("stats", "--ledger", l_dup1, "--ledger", self.write_json("cross.json", other))
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["ledgers"]["overall"]["ambiguous_count"], 2)
+        self.assertEqual(result["ledgers"]["overall"]["segments"]["sent_to_inbox"]["known_count"], 0)
+
+        # An intent on a new lane may know only the group. A notice cannot replace a request.
+        old = json.loads(Path(l_a_pend).read_text())
+        intent = old.pop("pending_send")
+        intent["group_id"] = rb["review_id"]
+        old_path = self.write_json("old.json", old)
+        for policy, complete in (("reply-once", False), ("no-reply", True)):
+            intent["reply_policy"] = policy
+            fresh = make_ledger("fresh", "dot", PEER_EMAIL, {}, {}, pending=intent)
+            rc, result = self.run_dispatch("stats", "--ledger", old_path, "--ledger", l_b,
+                                           "--ledger", self.write_json("fresh.json", fresh))
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result["ledgers"]["group_rounds"][0]["quorum_complete"], complete)
+
+        # A confirmed copy resolves a stale pending view of that exact lane.
+        newer = json.loads(Path(l_a_pend).read_text())
+        newer["pending_send"] = None
+        newer["sent_requests"]["a2_000002"] = mk_sent("a2_000002", "new", "dot", PEER_EMAIL, "fix_pend", 2, 20, 21)
+        newer["receipts"]["a2_000002"] = mk_rcpt("new_reply", 30, 35, 36)
+        rc, result = self.run_dispatch("stats", "--ledger", l_a_pend, "--ledger", l_b,
+                                       "--ledger", self.write_json("newer.json", newer))
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["ledgers"]["unconfirmed_pending_sends"], 0)
+        self.assertTrue(result["ledgers"]["group_rounds"][0]["quorum_complete"])
+
+        # Transport sequence numbers cannot order attempts from different owners.
+        alternate = make_ledger("fix_pend", "dot", PEER_EMAIL,
+                                {"a2_000002": newer["sent_requests"]["a2_000002"]},
+                                {"a2_000002": newer["receipts"]["a2_000002"]})
+        alternate["owner_email"] = "other@example.invalid"
+        rc, result = self.run_dispatch("stats", "--ledger", old_path, "--ledger", l_b,
+                                       "--ledger", self.write_json("alternate.json", alternate))
+        self.assertEqual(rc, 0, result)
+        self.assertIsNone(result["ledgers"]["same_peer_retries"])
+        self.assertFalse(result["ledgers"]["group_rounds"][0]["quorum_complete"])
+
+        # Same-second local timestamps and equal provider timestamps cannot establish ordering.
+        overlap = make_ledger("equal", "dot", PEER_EMAIL,
+                              {"req": mk_sent("req", "msg", "dot", PEER_EMAIL, "equal", 1, 2, 2)},
+                              {"req": mk_rcpt("reply", 2, 2, 2)})
+        rc, result = self.run_dispatch("stats", "--ledger", self.write_json("equal.json", overlap))
+        self.assertEqual(rc, 0, result)
+        for segment in result["ledgers"]["overall"]["segments"].values():
+            self.assertEqual((segment["known_count"], segment["anomaly_count"]), (0, 1))
+        overlap["peer_agent_id"] = PEER_EMAIL
+        rc, result = self.run_dispatch("stats", "--ledger", self.write_json("unsafe.json", overlap))
+        self.assertEqual(rc, 2)
+        self.assertNotIn(PEER_EMAIL, json.dumps(result))
 
         rc, bad_cut = self.run_dispatch("stats", "--ledger", l_b, "--cutoff-utc", "not-a-timestamp")
         self.assertEqual(rc, 2)

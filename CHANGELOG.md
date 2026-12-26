@@ -6,7 +6,8 @@
 
 - Separate ledgers by peer and task. A stable file lock protects each ledger across atomic replacements.
 - Bind formal review requests to a revision, phase, round and reviewer set. Export one verified receipt with `--out-accepted-body`. Defer first acceptance when the scan contains a malformed candidate alongside a match.
-- Use `dispatch_tool.py stats` (`dispatch-stats-v2`) with optional inclusive `--cutoff-utc` to freeze snapshots, deduplicate by owner mailbox and immutable provider message ID, mark duplicate `request_id` multi-sends ambiguous, separate per-send historical acceptance from required-lane latest acceptance, block completion on unreconciled pending replacements or cancelled/conflicting/ambiguous latest attempts, report unknown retries on multi-lane ambiguity, and emit four-segment timing without clamping reversed timestamps.
+- Use `dispatch_tool.py stats` (`dispatch-stats-v2`) with optional inclusive `--cutoff-utc` to filter dated ledger events, deduplicate by owner mailbox and immutable provider message ID, mark duplicate `request_id` multi-sends ambiguous, separate per-send historical acceptance from required-lane latest acceptance, block completion on unreconciled pending replacements or cancelled/conflicting/ambiguous latest attempts, report unknown retries on multi-lane ambiguity, and emit four-segment timing without clamping reversed timestamps.
+- Check `ledgers.cutoff_limitations` before interpreting historical results. Older ledgers may supply only provider SENT time. Undated cancellations, conflicts and pending intents conservatively block completion, and undated poll totals are withheld at a cutoff. Historical CSVs remain separate and unfiltered. Retain dated inputs for reproducible snapshots.
 
 ### Session ownership and formal review on 2026-12-26
 
