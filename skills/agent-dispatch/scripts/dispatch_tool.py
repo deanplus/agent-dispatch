@@ -3188,6 +3188,8 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         )
         if bind_errs:
             emit({"ok": False, "errors": bind_errs}, 2)
+        if ledger.get("cancel_requested") or ledger.get("task_state") != "active":
+            emit({"ok": False, "errors": ["cannot record a poll after cancellation or closure"]}, 2)
 
         req_id = ledger["current_request_id"]
         dedup = vr.get("dedup_status")
@@ -3248,8 +3250,6 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         if existing.get("status") == "conflict" or ledger.get("has_conflict"):
             emit({"ok": False, "errors": ["hard conflict fence active; cannot overwrite conflict receipt"]}, 2)
 
-        if ledger.get("cancel_requested") or ledger.get("task_state") != "active":
-            emit({"ok": False, "errors": ["cannot record a poll after cancellation or closure"]}, 2)
         if vr.get("ok") is not True or vr.get("errors") or vr.get("competing_candidates_observed"):
             emit({"ok": False, "errors": ["failed census cannot be recorded as successful"]}, 2)
         sole = vr.get("sole_receipt")

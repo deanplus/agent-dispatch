@@ -2501,14 +2501,25 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(vr1["ledger_binding"]["generation"], 0)
         self.assertIsNone(vr1["ledger_binding"]["poller_task_id"])
         vr1_p = self.write_json("vr1.json", vr1)
-        # A poll racing cancellation must never accept late mail or inflate accepted_count.
+        # A poll racing cancellation must never accept late mail, mark conflict, or inflate accepted_count.
         cancelled = self.write_json("cancelled.json", json.loads(Path(ledger).read_text()))
+        other_cancel = make_receipt_gmail_json("other_cancel", r_subj, make_receipt_body(in_reply_to=REQ1))
+        rc, conflict_vr = self.run_cli(
+            "verify-receipt", "--ledger", cancelled, "--peer-email", PEER_EMAIL,
+            "--search-json", self.write_json("cancel_conf_s.json", [{"id": "rcpt_r1"}, {"id": "other_cancel"}]),
+            "--search-max", "50", "--gmail-json", m_r1_p,
+            "--gmail-json", self.write_json("other_cancel.json", other_cancel),
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(conflict_vr["dedup_status"], "conflict")
+        conflict_vr_p = self.write_json("cancel_conf_vr.json", conflict_vr)
         for operation in ("begin-cancel", "finalize-cancel"):
             self.assertEqual(self.run_cli("ledger", operation, "--ledger", cancelled)[0], 0)
             before = Path(cancelled).read_bytes()
-            rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", cancelled, "--verify-receipt-json", vr1_p)
-            self.assertEqual(rc, 2)
-            self.assertEqual(Path(cancelled).read_bytes(), before)
+            for vr_path in (vr1_p, conflict_vr_p):
+                rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", cancelled, "--verify-receipt-json", vr_path)
+                self.assertEqual(rc, 2)
+                self.assertEqual(Path(cancelled).read_bytes(), before)
         cancelled_body = self.root / "cancelled.txt"
         rc, _ = self.run_cli(
             "verify-receipt", "--ledger", cancelled, "--peer-email", PEER_EMAIL, "--search-json", s_r1,
