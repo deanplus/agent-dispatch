@@ -43,7 +43,7 @@ Both layers default to `read-only` and strictly own communication (send, receive
 - **On the same host**, use the native CLI when its permission profile is available. Resume by UUID and give each concurrent job its own session. Never switch to `unrestricted` to work around an unavailable read-only profile.
 - **Across apps**, use one authorized message per peer. Dot can return a single email receipt. With access to the same material, send the authorized path and version digest. A shared file alone does not wake Grok.
 - **Grok can draft mail only.** The owner must click Send for each outbound message, including receipts. For optional input, consider `no-reply` with manual collection in Grok chat or a separately authorized output file. This starts no watcher and provides no verified email receipt.
-- **Gemini App has no standing inbound request listener in this setup.** An unsolicited request needs manual delivery. The app can watch for receipts in the session that sent the request. An operator reported a missed trigger without specifying which case applied. For a missing receipt wake, check the original sent message, inbox, poller, fallback ownership and callback history in that session. If the cause remains unclear, inspect manually and avoid resending. The local `agy_cli` runs independently.
+- **Gemini App has no standing inbound request listener in this setup.** An unsolicited request needs manual delivery. The app can watch for receipts in the session that sent the request. For a missing wake, first validate the original SENT envelope. Search all matching mail by peer and task, check the exact request ID, then inspect watcher ownership, cooldown, fallback and callback history in the initiating session. A clean empty search can precede later discovery of an already timestamped message. Resume with a fresh read-only scan before taking action. Do not resend on silence. The local `agy_cli` runs independently.
 
 ### Parallel dispatch
 
@@ -60,6 +60,8 @@ Report missing, malformed, conflicting and late replies per peer. A reply from o
 Supply one consistent snapshot per request to `stats`. It counts identical copies once, separates mailboxes even if the role is the same, and rejects inconsistent observations of the same request. Missing or out-of-range timestamps leave the duration unknown.
 
 In a [live test with manual Gmail polling](CHANGELOG.md), Dot completed a follow-up while Grok's first receipt was still pending. For ordinary tasks, `--group-id` labels related requests. Only a formal review binding supplies the phase and business round needed for group completion statistics.
+
+Before granting a formal pass, compare the artifact the reviewer actually read against the original bytes. For inline proposals, specify the encoding, newline format, final newline and exact boundaries. A digest copied from the request identifies the intended version only. If the reviewer computes a different digest or cannot access the bytes, preserve the findings, mark coverage limited and resolve the mismatch before approval.
 
 For formal reviews, a scan with one matching reply and a malformed candidate returns `status: deferred` from `ledger record-receipt` before first acceptance. Keep polling. A clean scan of the same reply can establish the proof. A different reply still triggers conflict handling. Cancellation stops new acceptance. In the archive, replay the original attempt number to restore missing evidence. A new vote requires a new reply.
 
@@ -179,5 +181,6 @@ Verify independently on live runs after checking the installed `trigger-v1.7-r2`
 - [x] Add `Review-Binding-v1` request binding, safe single-file `--out-accepted-body`, offline `accepted-receipt` proof verification, POSIX `flock` ledger mutual exclusion + `--ledger-root`, Grok merged-header line-1 diagnostics, offline read-only `stats`, and cross-repo integration tests with `review-archive.mts`
 - [ ] Complete live adversarial write-denial verification for `codex_cli` `read-only` (fresh, resumed, and resumed-from-unrestricted) once Codex quota resets, then lift fail-closed guard if verified
 - [x] Verify overlapping Dot and Grok mail requests, Dot follow-up, receipt deduplication and per-request timing with manual polling
-- [ ] Verify [multi-session polling and formal review rounds](todo.md), Grok draft / sent / received MIME, Gemini App missed wake & `G1–G11`, F2 spoofed-identity, F6 live interruption, and `antigravity` two-stage polling / early `approved` stop / `AGY_UNATTENDED` draft / F1–F9
+- [x] Reconcile a [bound proposal review](CHANGELOG.md) with per-peer ledgers, a dissenting receipt and the archive
+- [ ] Verify [automatic polling and same-version approval](todo.md), Grok draft / sent / received MIME, Gemini App fallback & `G1–G11`, F2 spoofed-identity, F6 live interruption, and `antigravity` two-stage polling / early `approved` stop / `AGY_UNATTENDED` draft / F1–F9
 - [ ] Complete full F1–F9 live acceptance for **Grok Bot** and integrate **Claude Duet** asynchronous channels and bidirectional local CLI adapters
