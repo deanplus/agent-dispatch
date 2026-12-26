@@ -433,6 +433,18 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         self.assertEqual(st_dup["historical_csv"]["duplicate_rows_skipped"], 13)
         self.assertEqual(st_dup["historical_csv"]["overall"]["sample_count"], 13)
 
+        header = "sample_group,phase,sample_version,peer,transport_round,arrival_seconds\n"
+        unsafe = self.write_text("unsafe.csv", header + "g,impl,1,peer@example.invalid,1,NaN\n")
+        output = self.scratch / "rejected.csv"
+        rc, error = self.run_dispatch("stats", "--csv", unsafe, "--out-csv", str(output))
+        self.assertEqual(rc, 2)
+        self.assertNotIn("peer@example.invalid", str(error))
+        self.assertFalse(output.exists())
+        invalid = self.write_text("invalid.csv", header + "g,impl,1,dot,1,NaN\n")
+        rc, result = self.run_dispatch("stats", "--csv", invalid)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(result["historical_csv"]["overall"]["median_arrival_seconds"])
+
         # 2. Ledger stats: dual review (2 distinct peers != retry), same-peer retry, missing timing, negative delta,
         # unconfirmed pending_send, no-reply excluded from acceptance denominator, and --out-csv zero PII
         lroot = self.root / "stats_ledgers"
@@ -499,6 +511,37 @@ class CrossRepoAndStatsTests(unittest.TestCase):
         self.assertEqual(gr["completion_status"], "quorum_complete_not_approved")
         self.assertEqual(gr["same_peer_retries"], 1)
         self.assertIsNotNone(gr["parallel_completion_seconds"])
+
+        # Use the real ledger shape, with request IDs deliberately out of transport order.
+        dot = json.loads(Path(d1["ledger"]).read_text())
+        grok = json.loads(Path(g1["ledger"]).read_text())
+        dot["sent_requests"] = dict(reversed(list(dot["sent_requests"].items())))
+        grok["receipts"]["sg_r1_333333"]["review_verdict"] = "approved"
+
+        def summary():
+            rc, result = self.run_dispatch(
+                "stats", "--ledger", self.write_json("dot.json", dot),
+                "--ledger", self.write_json("grok.json", grok),
+            )
+            self.assertEqual(rc, 0, result)
+            return result["ledgers"]["group_rounds"][0]
+
+        with self.subTest("wire approval alone cannot certify business pass"):
+            row = summary()
+            self.assertEqual(row["completion_status"], "quorum_approved")
+            self.assertIsNone(row["business_passed"])
+        with self.subTest("missing local initiation despite duplicate peer and Gmail dates"):
+            grok["sent_requests"]["sg_r1_333333"].pop("initiated_at_utc")
+            self.assertIsNone(summary()["parallel_completion_seconds"])
+        with self.subTest("latest retry outstanding"):
+            pending = dot["receipts"].pop("sd_r2_222222")
+            self.assertFalse(summary()["quorum_complete"])
+        with self.subTest("different target"):
+            dot["receipts"]["sd_r2_222222"] = pending
+            grok["sent_requests"]["sg_r1_333333"]["review_binding"]["target"] = self.c2
+            row = summary()
+            self.assertFalse(row["quorum_complete"])
+            self.assertEqual(row["completion_status"], "binding_conflict")
 
         # CSV output is 0600 and contains zero emails/paths/bodies
         self.assertTrue(out_csv.exists())

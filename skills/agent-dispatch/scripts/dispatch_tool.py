@@ -19,6 +19,7 @@ import errno
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -3721,11 +3722,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
                     epc = None
 
                 init_epoch = _iso_to_epoch_sec(srec.get("initiated_at_utc"))
-                if init_epoch is None and sent_ms is not None:
-                    init_epoch = sent_ms / 1000.0
                 acc_epoch = _iso_to_epoch_sec(rrec.get("accepted_at_utc")) if (accepted and isinstance(rrec, dict)) else None
-                if acc_epoch is None and accepted and recv_ms is not None:
-                    acc_epoch = recv_ms / 1000.0
 
                 ledger_rows.append(
                     {
@@ -3735,6 +3732,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
                         "phase": phase,
                         "business_round": b_round,
                         "required_reviewers": req_reviewers,
+                        "binding": rb,
+                        "lane": (slug, ledger.get("peer_email")),
                         "peer": peer,
                         "transport_round": t_round,
                         "reply_policy": reply_policy,
@@ -3768,40 +3767,42 @@ def cmd_stats(args: argparse.Namespace) -> None:
         by_peer: dict[str, list[dict[str, Any]]] = {}
         for r in ro_rows:
             by_peer.setdefault(r["peer"], []).append(r)
-        retries = sum(max(0, len(plist) - 1) for plist in by_peer.values())
+        # Transport rounds order requests only within one peer/slug ledger.
+        binding_conflict = any(r["binding"] != rlist[0]["binding"] for r in rlist)
+        req_revs = None if binding_conflict else rlist[0]["required_reviewers"]
+        retries = 0
+        latest = {}
+        for peer, lanes in by_peer.items():
+            rounds = [r["transport_round"] for r in lanes]
+            if (binding_conflict or len({r["lane"] for r in lanes}) != 1
+                    or not all(type(n) is int and n > 0 for n in rounds)
+                    or len(set(rounds)) != len(rounds)):
+                continue
+            retries += len(lanes) - 1
+            latest[peer] = max(lanes, key=lambda r: r["transport_round"])
         total_same_peer_retries += retries
-
-        req_revs = None
-        for r in ro_rows:
-            if isinstance(r["required_reviewers"], list):
-                req_revs = r["required_reviewers"]
-                break
 
         quorum_complete = False
         business_passed = False
-        completion_status = "unbound_quorum"
+        completion_status = "binding_conflict" if binding_conflict else "unbound_quorum"
         parallel_completion_sec: float | None = None
         parallel_timing_anomaly: str | None = None
 
         if req_revs:
-            accepted_by_peer: dict[str, dict[str, Any]] = {}
-            for m in req_revs:
-                m_acc = [r for r in by_peer.get(m, []) if r["status"] == "accepted"]
-                if m_acc:
-                    accepted_by_peer[m] = m_acc[-1]
-            quorum_complete = len(accepted_by_peer) == len(req_revs)
-            business_passed = quorum_complete and all(accepted_by_peer[m]["verdict"] == "approved" for m in req_revs)
-            if business_passed:
-                completion_status = "business_passed"
+            quorum_complete = all(latest.get(m, {}).get("status") == "accepted" for m in req_revs)
+            if quorum_complete and all(latest[m]["verdict"] == "approved" for m in req_revs):
+                # Only the archive can establish coverage and trusted session confirmation.
+                business_passed = None
+                completion_status = "quorum_approved"
             elif quorum_complete:
                 completion_status = "quorum_complete_not_approved"
             else:
                 completion_status = "quorum_incomplete"
 
             if quorum_complete:
-                starts = [r["init_epoch"] for r in ro_rows if r["peer"] in req_revs and r["init_epoch"] is not None]
-                ends = [accepted_by_peer[m]["acc_epoch"] for m in req_revs if accepted_by_peer[m]["acc_epoch"] is not None]
-                if len(starts) >= len(req_revs) and len(ends) == len(req_revs):
+                starts = [r["init_epoch"] for r in ro_rows if r["peer"] in req_revs]
+                ends = [latest[m]["acc_epoch"] for m in req_revs]
+                if None not in starts and None not in ends:
                     span = max(ends) - min(starts)
                     if span < 0:
                         parallel_timing_anomaly = "negative_parallel_span"
@@ -3858,22 +3859,28 @@ def cmd_stats(args: argparse.Namespace) -> None:
             peer = (raw_row.get("对端") or raw_row.get("peer") or "").strip()
             t_round_s = (raw_row.get("对端传输轮") or raw_row.get("transport_round") or "").strip()
             if not (grp and ph and ver and peer and t_round_s):
-                emit({"ok": False, "errors": [f"CSV row missing required dedup key fields in {cpath}: {raw_row!r}"]}, 2)
+                emit({"ok": False, "errors": [f"CSV row {reader.line_num} missing required dedup key fields"]}, 2)
+            status_raw = (raw_row.get("回执状态") or raw_row.get("receipt_status") or "").strip() or "incomplete"
+            verdict_raw = (raw_row.get("账本裁定") or raw_row.get("verdict") or "").strip() or None
+            # Only anonymized labels may flow into summary keys or the exported CSV.
+            labels = (grp, ph, ver, peer, t_round_s, status_raw, verdict_raw or "none")
+            if not all(re.fullmatch(r"[\w][\w.:-]{0,63}", label) for label in labels):
+                emit({"ok": False, "errors": [f"invalid anonymized label on CSV row {reader.line_num}"]}, 2)
             ckey = (grp, ph, ver, peer, t_round_s)
             if ckey in seen_csv_keys:
                 csv_dup_skipped += 1
                 continue
             seen_csv_keys.add(ckey)
 
-            status_raw = (raw_row.get("回执状态") or raw_row.get("receipt_status") or "").strip() or "incomplete"
-            verdict_raw = (raw_row.get("账本裁定") or raw_row.get("verdict") or "").strip() or None
             arr_raw = (raw_row.get("到信耗时秒") or raw_row.get("arrival_seconds") or "").strip()
             arr_val: float | None = None
             t_anom: str | None = None
             if arr_raw:
                 try:
                     parsed_arr = float(arr_raw)
-                    if parsed_arr < 0:
+                    if not math.isfinite(parsed_arr):
+                        t_anom = "invalid_arrival_value"
+                    elif parsed_arr < 0:
                         t_anom = "negative_arrival_delta"
                     else:
                         arr_val = round(parsed_arr, 3)
