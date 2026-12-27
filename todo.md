@@ -1,14 +1,19 @@
 # Active acceptance checks
 
-Keep raw mail, account identities and private ledgers outside Git. Start with the [recorded mail checks](CHANGELOG.md). No automatic resend or change to listener settings.
+Keep raw mail, identities and private ledgers outside Git. See [past observations](CHANGELOG.md) and [acceptance criteria](README.md). Do not automatically resend or change listener settings.
 
 ## Work to complete
 
-- [ ] **P0 · Consumer ownership.** Local Antigravity sidecars and Gemini App `schedules:list(include_all=true)` both confirmed zero active Gmail/dispatch broad listeners, and three-session shared-root mutual exclusion passed without outbound mail; still confirm no other-device broad watch wakes on scoped mail, coordinate any approved exclusion with read-back, and reconcile the historical idle Grok ledger with its original owner before cleanup.
-- [ ] **P1 · Grok formatting.** Match a failing draft input to its original sent and received MIME. R2 had two prose fields on one line and all nine envelope headers intact; a subsequent live probe kept 27c and 45c lines intact while merging a 73c prose line with the next line (`outbound_draft_input`), and Grok's own Sent copy showed the same merge alongside Gmail's Amazon SES DKIM-signed `text/plain`—narrowing the rewrite to between draft-tool submission and SES signing (excluding reader-only display). Without raw draft-card captures and sender MIME, the composer vs. mail-backend split and earlier 5-line merged header failures remain open. Test one variable at a time and keep owner-only Send and strict admission.
+- [ ] **P0 · Consumer ownership.** Check other devices for broad listeners that may wake on scoped mail. Read back any approved exclusions. Reconcile the idle Grok ledger with its original owner before cleanup.
+- [ ] **P1 · Grok formatting.** Match a failing draft input and card with the original sender and receiver MIME. Isolate composer changes from backend changes one variable at a time. Check merged envelope headers separately from prose wrapping. Keep owner-only Send and strict header validation.
+- [ ] **P1 · Gemini App installation.** On the next authorized sync, include the updated `SKILL.md`, `references/agents/gemini-app.md` and `references/inbound-triggers.md`. Read back the installed files and verify both watcher resource digests before using the new version.
 - [ ] **P2 · Low-friction Gemini Skill Store sync.** Add a local helper (e.g., `scripts/pack_gemini_skill.py`) that checks whether recent commits changed any Gemini-facing files (`SKILL.md`, `references/agents/gemini-app.md`, `references/inbound-triggers.md`, or templates), reports which peers auto-sync via local symlinks (Antigravity, Codex, Dot, Grok) vs. whether Gemini App actually needs re-upload, and builds a clean upload zip excluding `.mts` and `__pycache__` with exact SHA-256 digests.
+- [ ] **Duet.** Integrate asynchronous channels and bidirectional local CLI adapters.
 
 ## Awaiting acceptance
 
-- [ ] **P0 · Remaining authenticated polling paths.** Live desktop runs now verified sequential `check-tick`-before-search, fresh per-tick Stage B `gmail readonly get` duplicate checks, in-flight Stage B tick rejection during closure, fresh closure censuses, standalone pre-authorized conditional early stop (`approved_awaiting_user`), two-round live `mode: followup` handoff, and zero-remnant cleanup. Still pending live acceptance: empty-Stage-A followed by first acceptance on a Stage B tick, real unattended-runtime `AGY_UNATTENDED` send block and draft fallback (interactive sandbox shell `AGY_UNATTENDED=1` did not block `gmail mutate send`), live competing/conflict mail, and full F1–F9 negative paths.
-- [ ] **P1 · Next Gemini App receipt.** Collect the originating session's SENT, first candidate, Fast-Path result, fallback ownership, cooldown and callback times, then reconcile a manual scan without duplicating effects. Verify installed resources and [G1–G11](README.md). The historical examples do not identify the operator's original event.
+- [ ] **P0 · Antigravity.** Observe an empty Stage A followed by first acceptance on Stage B. Verify the send block and permitted draft fallback in a genuine unattended runtime. Cover competing receipts, conflicts and all F1–F9 failure paths live.
+- [ ] **P1 · Gemini App.** Record SENT, first candidate, Fast-Path result, fallback ownership, cooldown and callback times in the originating session. Reconcile a manual scan without duplicating effects. Verify G1–G11, including closure notice and listener cleanup. The original missed wake remains unidentified.
+- [ ] **Dot.** Repeat live F1–F9 on `trigger-v1.6`, including F2 with unverified identity and F6 with interrupted receipt delivery.
+- [ ] **Grok.** Complete live F1–F9 with owner-approved sending.
+- [ ] **Codex CLI.** When quota permits, verify write denial on fresh, resumed and previously unrestricted sessions. Keep unverified read-only profiles disabled.

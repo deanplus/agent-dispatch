@@ -3,7 +3,7 @@
 - **Canonical ID & Aliases**: `gemini_app` (`gemini`, `gemini-app`) | **Adapter**: `references/agents/gemini-app.md`
 - **Spec Revision & State Schema**: `trigger-v1.7-r2` | `gemini-v1.7.2` (wire protocol `agent-dispatch/v1` unchanged)
 - **Status & Roles**: `active` — primary initiator (`from: gemini_app`) + initiating-session receipt-loop receiver (`to: gemini_app`); legacy global fixed listener retired.
-- **Verification Basis**: Official Google docs (`18745518`, `17094710`) and empirical macOS desktop tests (non-US personal account). Pre-refactor `v1.7` observations (3-poll Fast-Path smoke test, multi-round Fast-Path captures, one Stage 1 timeout -> Stage 2 mount -> Stage 3 teardown & read-back clean) are kept separate from `trigger-v1.7-r2` static review and pending full live `G1–G11` acceptance.
+- **Verification basis** includes Google documentation (`18745518`, `17094710`) and macOS desktop tests on a non-US personal account. Check the installed resources and listener ownership before relying on this revision.
 
 ## 1. Outbound Dispatch, Capability Matrix & Watcher Lifecycle (`trigger-v1.7-r2`)
 

@@ -6,7 +6,6 @@
 - **Supported Roles**: Target receiver (`to: dot`) and single-hop receipt sender (`from: dot`, `kind: receipt`)
 - **Endpoint Address**: `<your-dot-address>@dotmail.com` (configure per deployment)
 - **Transport Channel & Envelope**: Dotmail email channel, bound to `assets/templates/envelope-email-plain.txt`
-- **Verification Basis**: Empirically verified in December 2026 (`[DISPATCH]` subscription wake-up, subagent creation and exact-name reuse, single new-email receipt delivery to Gmail); live trigger deployed and read back as `trigger-v1.3` with 8 failure-path spot checks (F2 platform-identity negative case and F6 live receipt interruption still pending live testing); upgraded and read back as `trigger-v1.6` in December 2026 with closure-notice verification (full live re-acceptance pending).
 
 ## 1. Platform-Level Positive Source Authentication, Project Allowlist & Top 9-Field Validation
 

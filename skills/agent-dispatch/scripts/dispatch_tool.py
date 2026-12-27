@@ -3274,8 +3274,10 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
             "status": "none",
             "seen_message_ids": [],
             "conflicts": [],
-            "effect_stages": dict(DEFAULT_EFFECT_STAGES),
         }
+        # Read-only receipts use the ledger's send, poller and notice states directly.
+        if ledger.get("review_mode") == "auto-revise" and "effect_stages" not in existing:
+            existing["effect_stages"] = dict(DEFAULT_EFFECT_STAGES)
 
         msgs = vr.get("messages") or []
         current = [m for m in msgs if isinstance(m, dict) and m.get("classification") == "admitted_target"]
@@ -3414,6 +3416,14 @@ def cmd_ledger_record_receipt(args: argparse.Namespace) -> None:
         emit({"ok": True, "request_id": req_id, "receipt": existing, "newly_accepted": newly_accepted}, 0)
 
 
+def set_closure_notice_state(ledger: dict[str, Any], state: str) -> None:
+    ledger["closure_notice_state"] = state
+    receipt = ledger["receipts"].get(ledger["current_request_id"])
+    # Mirror notices only for auto-revise and older receipts that already have stages.
+    if receipt and "effect_stages" in receipt:
+        receipt["effect_stages"]["closure_notice_state"] = state
+
+
 def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
     """B3 + B5 strict ordering: validate bound closure census & real terminal applicability BEFORE teardown."""
     with ledger_lock(args.ledger, exclusive=True) as ledger_real:
@@ -3487,10 +3497,8 @@ def cmd_ledger_begin_closure(args: argparse.Namespace) -> None:
 
         ledger["terminal_closure_intent"] = "pending"
         ledger["terminal_closure_purpose"] = args.closure_kind
-        ledger["closure_notice_state"] = args.notice_state
+        set_closure_notice_state(ledger, args.notice_state)
         ledger["closure_request_id"] = args.closure_request_id if args.notice_state == "pending" else None
-        if isinstance(rrec, dict):
-            rrec.setdefault("effect_stages", dict(DEFAULT_EFFECT_STAGES))["closure_notice_state"] = args.notice_state
         atomic_write_json(ledger_real, ledger)
         emit(
             {
@@ -3569,12 +3577,9 @@ def cmd_ledger_record_closure_notice(args: argparse.Namespace) -> None:
         if errs:
             emit({"ok": False, "errors": errs}, 2)
 
-        ledger["closure_notice_state"] = target
+        set_closure_notice_state(ledger, target)
         if target == "pending":
             ledger["closure_request_id"] = args.closure_request_id
-        cur_req = ledger.get("current_request_id")
-        if cur_req and cur_req in ledger["receipts"]:
-            ledger["receipts"][cur_req].setdefault("effect_stages", dict(DEFAULT_EFFECT_STAGES))["closure_notice_state"] = target
         atomic_write_json(ledger_real, ledger)
         emit({"ok": True, "closure_notice_state": target, "closure_request_id": ledger["closure_request_id"]}, 0)
 

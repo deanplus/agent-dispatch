@@ -224,6 +224,7 @@ class DispatchToolTests(unittest.TestCase):
         *,
         ledger_name: str = "ledger.json",
         task_kind: str = "review",
+        review_mode: str | None = None,
         opt_in: bool = False,
         enable_cond_stop: bool = True,
         mount_poller: bool = True,
@@ -249,6 +250,8 @@ class DispatchToolTests(unittest.TestCase):
             "--dispatch-date-minus-1d",
             "2026/12/24",
         ]
+        if review_mode is not None:
+            init_args.extend(["--review-mode", review_mode])
         if opt_in:
             init_args.append("--source-verified-opt-in")
         if enable_cond_stop:
@@ -1191,6 +1194,36 @@ class DispatchToolTests(unittest.TestCase):
     # 7. B5: Strict Closure Ordering, awaiting_authorization, & Independent cancel_task
     # ------------------------------------------------------------------
 
+    def test_auto_revise_and_legacy_receipt_stages(self) -> None:
+        ledger, _, subject = self.init_and_send_r1(review_mode="auto-revise", mount_poller=False)
+        msg = make_receipt_gmail_json("r1", subject + " [receipt]", make_receipt_body())
+        scan = ["verify-receipt", "--peer-email", PEER_EMAIL, "--search-max", "50",
+                "--search-json", self.write_json("ids.json", [{"id": "r1"}]), "--gmail-json", self.write_json("r1.json", msg)]
+        rc, vr = self.run_cli(*scan, "--ledger", ledger)
+        self.assertEqual(rc, 0, vr)
+        rc, result = self.run_cli("ledger", "record-receipt", "--ledger", ledger,
+                                  "--verify-receipt-json", self.write_json("vr.json", vr))
+        self.assertEqual(rc, 0, result)
+        stages = result["receipt"]["effect_stages"]
+        self.assertEqual(len(stages), 7)
+        self.assertEqual(stages["local_write_state"], "pending")
+
+        # Old read-only ledgers had the same nested stages as auto-revise.
+        legacy = json.loads(Path(ledger).read_text())
+        legacy["review_mode"] = "read-only"
+        for path in (ledger, self.write_json("legacy.json", legacy)):
+            rc, cc = self.run_cli(*scan, "--ledger", path, "--closure-census")
+            self.assertEqual(rc, 0, cc)
+            rc, result = self.run_cli("ledger", "begin-closure", "--ledger", path, "--notice-state",
+                                      "awaiting_authorization", "--closure-census-json", self.write_json("cc.json", cc))
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(json.loads(Path(path).read_text())["receipts"][REQ1]["effect_stages"],
+                             {**stages, "closure_notice_state": "awaiting_authorization"})
+            rc, result = self.run_cli("ledger", "record-closure-notice", "--ledger", path, "--state", "skipped_by_user")
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(json.loads(Path(path).read_text())["receipts"][REQ1]["effect_stages"],
+                             {**stages, "closure_notice_state": "skipped_by_user"})
+
     def test_b5_closure_ordering_interruption_and_independent_cancel(self) -> None:
         ledger, _, _ = self.init_and_send_r1(task_kind="review", enable_cond_stop=False)
         r_subj = f"[DISPATCH][{TASK_SLUG}] Round 1 review [receipt]"
@@ -1211,8 +1244,9 @@ class DispatchToolTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0, vr)
         vr_path = self.write_json("vr1.json", vr)
-        rc, _ = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_path)
-        self.assertEqual(rc, 0)
+        rc, recorded = self.run_cli("ledger", "record-receipt", "--ledger", ledger, "--verify-receipt-json", vr_path)
+        self.assertEqual(rc, 0, recorded)
+        self.assertNotIn("effect_stages", recorded["receipt"])
 
         # Fresh closure census must verify exact accepted (message_id, digest)
         rc, cc = self.run_cli(
@@ -1268,6 +1302,7 @@ class DispatchToolTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0, bc)
         self.assertEqual(bc["listener_cleanup_state"], "active")  # persisted BEFORE kill!
+        self.assertNotIn("effect_stages", json.loads(Path(ledger).read_text())["receipts"][REQ1])
 
         # Cannot send notice or finalize before poller kill
         rc, _ = self.run_cli("ledger", "finalize-closure", "--ledger", ledger)
@@ -1326,6 +1361,10 @@ class DispatchToolTests(unittest.TestCase):
         rc, fin = self.run_cli("ledger", "finalize-closure", "--ledger", ledger)
         self.assertEqual(rc, 0, fin)
         self.assertEqual(fin["task_state"], "closed")
+        closed = json.loads(Path(ledger).read_text())
+        self.assertEqual(closed["closure_notice_state"], "sent")
+        self.assertEqual(closed["poller"]["listener_cleanup_state"], "deleted")
+        self.assertNotIn("effect_stages", closed["receipts"][REQ1])
 
         # Independent cancel_task works with 0 receipts AND works under conflict fence (preserving conflict evidence)!
         l_cancel = str(self.root / "ledger_cancel.json")
