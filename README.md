@@ -109,6 +109,8 @@ node --experimental-strip-types --test tests/test_local_cli_transport.mjs
 
 Local checks, remote installation and live behavior require separate evidence. Read back the installed Gemini resources with `get_skill_resources`, verify the revision and both SHA-256 digests, and check listener ownership with `schedules:list(include_all=true)` before live testing. See [open checks](todo.md) and [historical observations](CHANGELOG.md).
 
+Before publishing, inspect the full history you plan to push, including author and committer addresses (`git log --format=fuller main`) and earlier file versions (`git log -p -m --root main`). The documentation checker scans the working tree only. Use synthetic session IDs and example paths. Keep raw mail, local ledgers and review reports outside Git. Ignoring a file leaves any earlier commits containing it intact.
+
 ## Example Dispatches
 
 - **One-way task**: `/to-dot Verify the citation figures in ~/Documents/example.md`

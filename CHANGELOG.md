@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Public release
+
+- Remove personal contact details, local paths and private activity identifiers from the published history. Document how to check earlier revisions and Git identities before pushing.
+
 ### Receipt state and documentation
 
 - New read-only Antigravity receipts omit `effect_stages`, including during closure and notice updates. Preserve existing receipts and the seven fields for `auto-revise`. The wire format is unchanged.
