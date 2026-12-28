@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Getting started
+
+- Add project and user installation instructions for Codex, an unsent first task and an offline format check. List the setup needed for each mail and local CLI route.
+
 ### Public release
 
 - Remove personal contact details, local paths and private activity identifiers from the published history. Document how to check earlier revisions and Git identities before pushing.

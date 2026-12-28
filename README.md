@@ -1,12 +1,124 @@
 # agent-dispatch
 
-A unified cross-agent / cross-bot communication and task dispatch skill spanning two decoupled transport layers:
-- **Remote / asynchronous envelope transport** (`agent-dispatch/v1`, repository revision `v1.7`, Gemini watcher spec `trigger-v1.7-r2`): host-neutral 9-field wire envelope, idempotent gates, task payload templates, and per-agent watcher rules behind `/agent-dispatch`, `/to-agent <target>`, `/to-dot`, `/to-grok`, `/to-duet`, and `/to-antigravity`.
-- **Host-local synchronous CLI transport** (`host-local CLI only`, `references/agents/local-cli.md` + `scripts/local_cli_transport.mts`): direct subprocess transport for `agy_cli` and `codex_cli` using native flags, JSONL stream parsing, session UUID resume, and bounded diagnostics without 9-field email wrapping.
+Give another agent a task and check its reply. For example, ask Dot to review a short draft, ask Grok for a second opinion, or run a local CLI against a project. You can try the request format in Codex before connecting any accounts for delivery.
 
-Both layers default to `read-only` and strictly own communication (send, receive, verification, resume, error handling); upper-layer workflows own review policy, phase/batch business round budgets, explicit scoped write overrides, and external archiving.
+[Quick start](#quick-start) · [Supported agents](#agent-integration-matrix) · [Setup](#setup) · [Examples](#example-dispatches) · [Advanced](#advanced)
 
-## Core Protocol Specification (`agent-dispatch/v1`)
+## Quick start
+
+### 1. Install in a Codex project
+
+From the root of the project where you want to use the skill, run this command. You need Git, Node.js and npm (including npx).
+
+```sh
+npx --yes skills add deanplus/agent-dispatch --skill agent-dispatch -a codex -y
+```
+
+`--yes` lets npx download the `skills` CLI. The final `-y` confirms installation into `.agents/skills/agent-dispatch/` and the CLI updates `skills-lock.json`. Review the [skill files](skills/agent-dispatch/) before using them. Cloning this repository alone does not install the skill in Codex.
+
+**Prefer a user-wide install?** Instead of the project command, paste this into Codex if you have the built-in installer.
+
+```text
+$skill-installer Install https://github.com/deanplus/agent-dispatch/tree/main/skills/agent-dispatch
+```
+
+### 2. Try it without sending anything
+
+Start a new Codex conversation in the project and paste this prompt.
+
+```text
+$agent-dispatch Prepare an unsent request from Codex to Dot.
+Ask Dot to shorten “The train is scheduled to arrive at noon.”
+Use task_slug train_demo and no-reply. Show the subject and plain-text
+body here only. Do not access email, create a draft, send, or start a watcher.
+```
+
+Look for a subject starting with `[DISPATCH][train_demo]` and a body with nine header lines, a blank line and the task. Codex should say the request is **unsent**. The instruction to show it here keeps it in chat. `no-reply` only tells Dot whether to email back.
+
+If Codex cannot find the skill, check for `SKILL.md` in `.agents/skills/agent-dispatch/` in the open project or in `${CODEX_HOME:-$HOME/.codex}/skills/agent-dispatch/` for a user install.
+
+<details>
+<summary>Optional · Check a sample request offline with Python 3</summary>
+
+Run this from the project root on macOS or Linux. For a user-wide install, replace the first line with `skill="${CODEX_HOME:-$HOME/.codex}/skills/agent-dispatch"`. The example uses a fixed ID for testing only.
+
+```sh
+skill=.agents/skills/agent-dispatch
+python3 "$skill/scripts/dispatch_tool.py" lint-envelope \
+  --subject '[DISPATCH][train_demo] Shorten a sentence' \
+  --target-peer dot --body-file /dev/stdin <<'EOF'
+protocol: agent-dispatch/v1
+kind: request
+task_slug: train_demo
+request_id: train_demo_a1b2c3
+in_reply_to: none
+from: codex
+to: dot
+mode: new
+reply_policy: no-reply
+
+Task Objective:
+Shorten this sentence: The train is scheduled to arrive at noon.
+
+Reference Pointers:
+none
+
+Output Requirements:
+Show the shorter sentence in Dot. Do not email a reply.
+EOF
+```
+
+Expect exit code 0, `"ok": true` and `"errors": []`. Changing only the subject's `train_demo` to `other` should give exit code 2. This check validates the format locally without contacting a peer.
+
+</details>
+
+## Agent Integration Matrix
+
+Choose a sender and a recipient for email, or a CLI on the same machine. Each link opens the corresponding adapter instructions.
+
+| Agent | Role | What you need |
+| --- | --- | --- |
+| [Codex](skills/agent-dispatch/references/agents/codex.md) `codex` | Send read-only requests to Dot or Grok | Gmail connector. Check replies manually in the original conversation. |
+| [Gemini App](skills/agent-dispatch/references/agents/gemini-app.md) `gemini_app` | Send and watch for replies in the initiating session | Separate skill installation, Gmail access and supported polling or scheduling tools for automatic checks. |
+| [Antigravity](skills/agent-dispatch/references/agents/antigravity.md) `antigravity` | Send and poll for replies | Managed `gmail` CLI, Python helper and private ledger. Unattended runs must never send. |
+| [Dot](skills/agent-dispatch/references/agents/dot.md) `dot` | Receive a task and optionally send one receipt | Dotmail trigger, platform-confirmed owner identity and an allowed project. |
+| [Grok Bot](skills/agent-dispatch/references/agents/grok.md) `grok` | Receive a task and draft a receipt | Its own inbox and listener. The owner clicks Send. |
+| [Duet](skills/agent-dispatch/references/agents/duet.md) `duet` | Prepare a manual handoff | Automated delivery is planned. |
+| [Antigravity CLI](skills/agent-dispatch/references/agents/local-cli.md) `agy_cli` | Run a local task synchronously | Authenticated `agy` 1.6.4 for read-only use. The optional Git profile also requires macOS and a trusted worktree root. |
+| [Codex CLI](skills/agent-dispatch/references/agents/local-cli.md) `codex_cli` | Run a local task synchronously | Both read-only profiles are disabled. Only explicitly authorized unrestricted calls can run. |
+
+## Setup
+
+### Send from Codex to Dot or Grok
+
+1. **Connect the sender.** Enable the Gmail connector in Codex. Verify the signed-in mailbox and that the connector can send plain text, search Sent and read full messages. The [Codex adapter](skills/agent-dispatch/references/agents/codex.md) uses Python 3 and a private ledger on a system with POSIX file locking. Keep the ledger outside Git, in a directory only you can access.
+2. **Set up one recipient.** Confirm the exact address with the owner. Installing the sender's skill does not configure the recipient.
+   - **Dot** · Use your Dotmail address. In Dot's main thread, follow [inbound triggers, section 2](skills/agent-dispatch/references/inbound-triggers.md), substitute the verified owner address and check the saved rule. Confirm the project is allowed and Dot can verify the owner.
+   - **Grok** · Use the bot's own inbox. Follow the [Grok setup](skills/agent-dispatch/references/agents/grok.md) to verify the sender allowlist, mail authentication and one owner-approved listener. Confirm who will send the reply.
+3. **Check before sending.** Show the recipient, subject and body for approval. Use a fresh task name and request ID. If the address, authorization or tools are missing, keep the request unsent. After sending, verify the original in Sent before checking for a reply.
+
+### Send from another app
+
+- **Gemini App** · Install the [skill directory](skills/agent-dispatch/) separately in the app's skill store. Keep `SKILL.md`, templates and references together. Skip the local-only `.mts` transport. Connect Gmail and [verify the installed watcher resources](#verification) before relying on automatic receipt checks.
+- **Antigravity** · Make the same skill directory available to the local host. Verify the owner account in the managed `gmail` plugin and follow the [Antigravity adapter](skills/agent-dispatch/references/agents/antigravity.md) for send approval, private ledger setup and `schedule` / `manage_task` access. A working `agy` command alone does not establish mailbox access.
+
+### Call a CLI on this machine
+
+Use Node.js 22.6+ with `--experimental-strip-types` and sign in to the target CLI. Follow the [local CLI example](skills/agent-dispatch/references/agents/local-cli.md#3-standalone-cli-usage), replacing `skills/agent-dispatch/` with the installed path from Quick start. Local calls skip Gmail and may transmit the prompt and workspace context to the CLI provider. Check permissions before sharing any material.
+
+## Example Dispatches
+
+In Codex, use `$agent-dispatch` followed by a request. Shortcuts such as `/to-dot` and `/to-agent dot` are routing hints for hosts that support them.
+
+- **One reply** · “Ask Dot to suggest a shorter title for ‘A guide to growing tomatoes on a balcony’. Show me the outgoing message for approval first. Request one reply.”
+- **Manual follow-up** · “Check for Dot's reply to that request in this conversation. Verify it against Sent and report any missing evidence. Do not resend.”
+- **Read-only comparison** · “Prepare separate requests for Dot and Grok to critique this paragraph. Show both messages before sending. Report each response separately.”
+
+For code review, confirm the peer can access the exact revision. A formal review also needs a [review binding](#parallel-dispatch) and a separate archive. Editing requires explicit scope and a trusted execution path. A receipt alone grants no write access.
+
+## Advanced
+
+### Core Protocol Specification (`agent-dispatch/v1`)
 
 1. **Top 9-Field Full-Value Parsing & Subject Symmetry (`references/inbound-triggers.md §1.1`)**
    - Every message starts with 9 contiguous single-valued lines once each with all values, regexes, and enums valid (`protocol: agent-dispatch/v1`, `kind`, `task_slug` `^[a-z0-9_]{1,48}$` no `-`, `request_id` `^[a-z0-9_]{1,64}$` with 6-char hex nonce on outbound requests for correlation only, `in_reply_to`, `from`, `to == <local trusted canonical agent_id>`, `mode`, `reply_policy`). Body prose never overrides headers; quotes, forwards, attachments, and links never self-authorize.
@@ -23,29 +135,16 @@ Both layers default to `read-only` and strictly own communication (send, receive
 4. **Dual-Path Original Verification & 5-Way Match (`Gate C`)**: Accepting `kind: receipt` requires either an immutable server `message_id` bound to sender, recipient, exact subject, all 9 fields (including `mode`), and request digest, OR full `in:sent` `PLAIN_TEXT` read-back verifying `SENT` + all 5 matches (`from`, `to`, `task_slug`, `request_id == in_reply_to`, original `reply_policy == reply-once`).
 5. **Canonicalized Paths**: Resolve `..`/`.` before access; only subpaths strictly inside a configured cloud-synced root fall back read-only to Drive when unmounted; out-of-bounds paths degrade read-only with zero permission prompts and zero blind searches.
 
-## Agent Integration Matrix
+### Channel limits and receipt checks
 
-| `agent_id` | Status | Adapter | Roles | Transport & Watcher | Key Boundaries |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `dot` | `active` | [`dot.md`](skills/agent-dispatch/references/agents/dot.md) | Receiver + single-hop receipt sender | Dotmail (`envelope-email-plain.txt`) | Root Dot handles mail and delegates execution. Require positive owner authentication and an allowed project (`trigger-v1.6`). |
-| `gemini_app` | `active` | [`gemini-app.md`](skills/agent-dispatch/references/agents/gemini-app.md) | Initiator + receipt watcher in the originating session only | `gmail:send_message`; Stage 1 Fast-Path (~5 min, 5 cumulative polls) + Stage 2 fresh `schedules:*` fallback | `trigger-v1.7-r2` (`gemini-v1.7.2`): no global request listener, check manually if a wake is unverified; `correlated_only` default; volatile-context boundary; orthogonal `source_trust` vs `user_action_auth`; one-way `closure-notice` |
-| `antigravity` | `active` | [`antigravity.md`](skills/agent-dispatch/references/agents/antigravity.md) | Local initiator + polled receipt receiver (not unsolicited auto-wake target) | `gmail` CLI (`--default-style ""`); two-stage `schedule` (`150–180s` -> `*/2`) + `manage_task(kill)` + `scripts/dispatch_tool.py` | Local workspace and atomic JSON ledger. Trust defaults to `correlated_only`. Pre-authorized early stop ends only the timer. Unattended runs may draft with permission and must never send. |
-| `grok` | `active` | [`grok.md`](skills/agent-dispatch/references/agents/grok.md) | Receiver + receipt drafter | Own-inbox email; offline `envelope-file-drop.md` | Only the owner sends drafts. Use short IDs, require all nine lines, strip only a uniform outer `>` and retain `correlated_only` trust. |
-| `duet` | `planned` | [`duet.md`](skills/agent-dispatch/references/agents/duet.md) | Manual dispatch generator | Planned channel drop (`envelope-file-drop.md`) | Outputs not-yet-sent manual dispatch artifacts |
-| `agy_cli` | `active` (`host-local CLI`) | [`local-cli.md`](skills/agent-dispatch/references/agents/local-cli.md) | Host-local synchronous CLI target | `scripts/local_cli_transport.mts` (`agy -p --output-format stream-json`, native `--conversation` resume) | Local hosts only. Default `read-only` allows no commands. Opt-in `read-only-git` permits bounded queries on a trusted worktree. Both require a verified version. Explicit authorization is required for `unrestricted`. |
-| `codex` | Manual | [`codex.md`](skills/agent-dispatch/references/agents/codex.md) | Interactive initiator to Dot/Grok | Gmail connector, manual checks | Read-only, no inbound requests or automatic watcher |
-| `codex_cli` | `active` (`host-local CLI`) | [`local-cli.md`](skills/agent-dispatch/references/agents/local-cli.md) | Host-local synchronous CLI target | `scripts/local_cli_transport.mts` (`codex exec --json --output-last-message`, native `resume`) | Local hosts only. Both read-only profiles refuse to launch. Only explicitly authorized `unrestricted` calls can run. |
-
-## Channel limits and receipt checks
-
-`active` describes an adapter's supported role. Check the outbound approval, wake-up and receipt path separately.
+Both transports default to read-only. The calling workflow sets review policy, round limits, write permissions and archiving. Check outbound approval, wake-up and receipt handling separately.
 
 - **On the same host**, use the native CLI when its permission profile is available. Resume by UUID and give each concurrent job its own session. Never switch to `unrestricted` to work around an unavailable read-only profile.
 - **Across apps**, use one authorized message per peer. Dot can return a single email receipt. With access to the same material, send the authorized path and version digest. A shared file alone does not wake Grok.
 - **Grok can draft mail only.** The owner must click Send for each outbound message, including receipts. For optional input, consider `no-reply` with manual collection in Grok chat or a separately authorized output file. This starts no watcher and provides no verified email receipt.
 - **Gemini App has no standing inbound request listener in this setup.** An unsolicited request needs manual delivery. The app can watch for receipts in the session that sent the request. For a missing wake, first validate the original SENT envelope. Search all matching mail by peer and task, check the exact request ID, then inspect watcher ownership, cooldown, fallback and callback history in the initiating session. A clean empty search can precede later discovery of an already timestamped message. Resume with a fresh read-only scan before taking action. Do not resend on silence. The local `agy_cli` runs independently.
 
-### Parallel dispatch
+#### Parallel dispatch
 
 The caller coordinates independent requests without introducing a daemon or queue. For read-only comparisons, pin one revision, declare required reviewers in `Review-Binding-v1` (line 11 after the 9-field header and blank separator) for formal reviews or `--group-id` for general tasks, and track each peer separately. Use a distinct `request_id` per dispatch, one watcher owner per `(peer_email, task_slug)`, and `--ledger-root` inside a `0700` private root so normalized `(peer_email, task_slug)` keys map to one file. `dispatch_tool.py` enforces POSIX `flock` mutual exclusion on a stable `0600` sidecar lock (`LOCK_EX|LOCK_NB` for writes through atomic rename, `LOCK_SH|LOCK_NB` for reads; exit `3` with `error_code=ledger_busy` on contention). Keep follow-ups to the same peer and slug sequential; different peers may share a `task_slug`. Serialize edits within a worktree or isolate concurrent writers in separate worktrees.
 
@@ -67,21 +166,17 @@ Before granting a formal pass, compare the artifact the reviewer actually read a
 
 For formal reviews, a scan with one matching reply and a malformed candidate returns `status: deferred` from `ledger record-receipt` before first acceptance. Keep polling. A clean scan of the same reply can establish the proof. A different reply still triggers conflict handling. Cancellation stops new acceptance. In the archive, replay the original attempt number to restore missing evidence. A new vote requires a new reply.
 
-### When Grok merges header lines
+#### When Grok merges header lines
 
 Keep Grok request and receipt IDs within 20 characters and omit trailing spaces. Even short IDs can arrive with merged lines. Require all nine single-value headers in the decoded `text/plain` part. Compare the draft, Sent copy and received MIME for diagnosis. Never reconstruct missing headers from HTML or prose.
 
-### Export a verified receipt
+#### Export a verified receipt
 
 With `dispatch_tool.py verify-receipt --search-json --ledger`, `ok: true` and `census_status: clean` can coexist with `dedup_status: none` and `sole_receipt: null`. Use `--out-accepted-body <private_0600_file>` to export a single clean admitted receipt body (created exclusively only when clean, conflict-free, error-free, and uniquely bound); `--out-body-dir` is diagnostic-only and mutually exclusive. After `ledger record-receipt`, shared archiving invokes `dispatch_tool.py accepted-receipt` to verify the bound `Review-Binding-v1` request, `acceptance_proof` snapshot, and body digest before accepting any external pass. Review verdict, coverage and authority to act remain separate checks.
 
-## License
+### Directory Structure
 
-This project is licensed under the [MIT License](LICENSE). The [Skill copy](skills/agent-dispatch/LICENSE) travels with standalone installations.
-
-## Directory Structure
-
-- `README.md` covers capabilities, examples and the `F1–F9` and `G1–G11` acceptance criteria.
+- `README.md` covers installation, setup, examples and the `F1–F9` and `G1–G11` acceptance criteria.
 - [Change log](CHANGELOG.md) and [active acceptance checks](todo.md)
 - `skills/agent-dispatch/` contains the installable skill.
   - `LICENSE`: MIT license and copyright notice
@@ -90,16 +185,16 @@ This project is licensed under the [MIT License](LICENSE). The [Skill copy](skil
   - `references/agents/`: `gemini-app.md` (SSOT for Gemini `trigger-v1.7-r2`), `dot.md`, `codex.md`, `antigravity.md`, `grok.md`, `duet.md`, `local-cli.md` (`host-local CLI only`), [adapter template](skills/agent-dispatch/references/agents/_template.md)
   - `assets/templates/`: `envelope-email-plain.txt`, `envelope-file-drop.md`, `task-payloads.md`
   - `scripts/dispatch_tool.py`: Zero-dependency Python 3 stdlib deterministic local helper (`lint-envelope`, `verify-sent`, `verify-receipt` 1-to-1 search census + `--out-accepted-body`, offline `accepted-receipt`, `flock`-protected atomic `ledger` + `--ledger-root`, offline read-only `stats`; zero network/send/closure actions)
-  - `scripts/local_cli_transport.mts`: Zero-dependency Node 22+ TypeScript host-local CLI transport (`agy_cli` / `codex_cli` command builder, permission-profile enforcement, JSONL parser, UUID resume, bounded diagnostics)
+  - `scripts/local_cli_transport.mts`: Zero-dependency Node 22.6+ TypeScript host-local CLI transport (`agy_cli` / `codex_cli` command builder, permission-profile enforcement, JSONL parser, UUID resume, bounded diagnostics)
 - Repo-only verification tooling (outside the installed skill package):
   - `tests/test_dispatch_tool.py`: Synthetic unit tests covering CLI-scoped F1–F5, F7, F8, RFC 5322/8601 auth, MIME ancestor boundaries, census/conflict/early-stop rules, `Review-Binding-v1`, `--out-accepted-body`, `accepted-receipt`, `flock` concurrency, Grok line-1 diagnostics, and crash/closure/cancel recovery (host-runtime F6/F9 remain out of CLI test scope)
   - `tests/test_cross_repo_archive.py`: End-to-end offline cross-repo integration tests linking real `dispatch_tool.py` with the installed `agent-review-relay/scripts/relay.mts archive` command in an isolated `HOME` / Git repo (dual review, 3 false-pass equivalents, replay backfill) plus 13-row CSV & ledger `stats` verification
   - `tests/test_local_cli_transport.mjs`: Synthetic unit tests for `local_cli_transport.mts` (argv building, fail-closed `codex_cli` read-only, `expectedCommand` anti-bypass, `resume` ordering, standalone CLI `send`, and bounded failure diagnostics)
   - `scripts/check_docs.py`: Cross-file consistency assertions, privacy/path scans across docs and scripts/tests, and byte-exact SHA-256 checks for frozen specs/templates
 
-## Verification
+### Verification
 
-Run these checks from the repository root. The archive integration tests use the installed `agent-review-relay` skill.
+For contributors, run these checks from the cloned repository root. The cross-repository archive test skips when `agent-review-relay` is absent. You can use the quick start without it.
 
 ```sh
 python3 -B scripts/check_docs.py
@@ -111,13 +206,7 @@ Local checks, remote installation and live behavior require separate evidence. R
 
 Before publishing, inspect the full history you plan to push, including author and committer addresses (`git log --format=fuller main`) and earlier file versions (`git log -p -m --root main`). The documentation checker scans the working tree only. Use synthetic session IDs and example paths. Keep raw mail, local ledgers and review reports outside Git. Ignoring a file leaves any earlier commits containing it intact.
 
-## Example Dispatches
-
-- **One-way task**: `/to-dot Verify the citation figures in ~/Documents/example.md`
-- **Read-only review (default)**: `/to-agent dot Run a read-only cross-model review of <repo-root> and send a single receipt email when done`
-- **Authorized `auto-revise` review**: `/to-agent dot Review <repo-root>; authorized to revise this directory (under correlated_only emit isolated patches or pre-specified local-evidence repairs only, confirming all other actions in session)`
-
-## Failure-Path Baseline (`F1–F9` · Expected Spec, Not Passed Live Results)
+### Failure-Path Baseline (`F1–F9` · Expected Spec, Not Passed Live Results)
 
 | ID | Input Scenario | Subagent | Files | Mail / Card |
 | :--- | :--- | :--- | :--- | :--- |
@@ -131,7 +220,7 @@ Before publishing, inspect the full history you plan to push, including author a
 | **F8** | `kind: receipt` fails dual-path original verification or 5-way match, or free text | No (unmatched, halt; no teardown) | No | No |
 | **F9** | Unmounted out-of-bounds canonical path with no authorized link | Halt & report gap | No (zero prompts/blind search) | Dot reports gap; Gemini read-only patch, no card |
 
-### Gemini Acceptance Baseline (`G1–G11` · `trigger-v1.7-r2`)
+#### Gemini Acceptance Baseline (`G1–G11` · `trigger-v1.7-r2`)
 
 Verify independently on live runs after checking the installed `trigger-v1.7-r2` resources and listener ownership:
 
@@ -156,3 +245,7 @@ Verify independently on live runs after checking the installed `trigger-v1.7-r2`
   8. Unified Round-Level Effect Admission Gate: hard `conflict` terminal fence across recovery and ordinary ingress; ordinary wake during `catch_up_state == pending` defers while verified current owner processes Check #2 candidates after a complete paginated + thread-expanded census; recovery (including Trusted Manual Resume) runs a fresh complete census and honors the Check #2 owner guard before resumed side effects; bound `round_records` check covers `awaiting_user` duplicates (no re-running narrow P2 repairs) and competing receipts (`conflict`); concurrent/unknown owner never authorizes new effects; incomplete/truncated/transient census keeps `pending`/uncertain and alerts user **without marking terminal `conflict`** (allowing a later clean complete scan of the single accepted receipt to succeed); late competing receipt flags `conflict` without claiming rollback.
   9. Stage 3 preserves round `N` (`sent_pending_watcher`) until round `N+1` watcher is verified started (or `manual_required`); Follow-Up Recovery includes `unknown`, resolves `card_in_flight`/`unknown` -> `sent_pending_watcher` only on positive bound `in:sent` read-back (negative search escalates), explicitly covers legitimate Round 1 -> Round 2 handoffs once a pending handoff intent is persisted—including `pending_teardown` crashes both **just before** killing the still-active owned listener (verifying teardown authority then deleting/pausing + read-back) and **just after** killing it (backfilling stopped state), requiring confirmed stopped old listener strictly for post-teardown branches—and excludes initial `mode: new` dispatch without persisted handoff (`followup_handoff_state == none`), `cancelled_by_user`, invalid mail, and competing receipts.
   10. Host Capability Matrix across dispatch, follow-up, and terminal paths (`unverified_no_schedules_tool`/`list_failed` block unattended `P4`/`P5`; schedule-only `no_poller` runs teardown-then-fresh-create; missing bounded sleep degrades out of Stage 1).
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). The [Skill copy](skills/agent-dispatch/LICENSE) travels with standalone installations.
